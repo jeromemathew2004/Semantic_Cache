@@ -1,3 +1,5 @@
+from typing import Literal
+
 from fastapi import FastAPI
 from pydantic import BaseModel
 
@@ -19,6 +21,8 @@ class LookupRequest(BaseModel):
 class LookupResponse(BaseModel):
     hit: bool
     response: str | None
+    match_type: Literal["exact", "semantic"] | None
+    similarity: float | None
 
 
 class StatsResponse(BaseModel):
@@ -36,8 +40,13 @@ def store(request: StoreRequest) -> dict[str, bool]:
 
 @app.post("/cache/lookup")
 def lookup(request: LookupRequest) -> LookupResponse:
-    response = cache.get(request.prompt)
-    return LookupResponse(hit=response is not None, response=response)
+    result = cache.lookup(request.prompt)
+    return LookupResponse(
+        hit=result.hit,
+        response=result.response,
+        match_type=result.match_type,
+        similarity=result.similarity,
+    )
 
 
 @app.get("/stats")

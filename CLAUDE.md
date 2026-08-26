@@ -33,3 +33,9 @@ existing projects: mini-vllm (inference engine), PaperLab (RAG/retrieval).
 - docs/build-log.md — dated entry after each increment: what, why, what I learned
 - docs/concepts/ — one file per new theory topic (cosine similarity, LRU, etc.)
 - docs/decisions.md — design tradeoffs as they're made, one paragraph each
+- docs/architecture.md — living reference of every Python file in the
+  project: path + one-line purpose, key classes/functions explained in
+  plain language (why, not just signature), how it connects to other
+  files, anything non-obvious. Update after any increment that adds,
+  removes, or meaningfully changes a file — rewrite the relevant
+  section, don't just note that it changed.

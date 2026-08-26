@@ -1,0 +1,32 @@
+from typing import Protocol
+
+import numpy as np
+from sentence_transformers import SentenceTransformer
+
+
+class Embedder(Protocol):
+    """Anything that turns text into a vector can be swapped in here."""
+
+    def embed(self, text: str) -> np.ndarray: ...
+
+
+class SentenceTransformerEmbedder:
+    def __init__(self, model_name: str = "all-MiniLM-L6-v2") -> None:
+        self._model = SentenceTransformer(model_name)
+
+    def embed(self, text: str) -> np.ndarray:
+        return self._model.encode(text)
+
+
+_default_embedder: Embedder | None = None
+
+
+def get_default_embedder() -> Embedder:
+    global _default_embedder
+    if _default_embedder is None:
+        _default_embedder = SentenceTransformerEmbedder()
+    return _default_embedder
+
+
+def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
