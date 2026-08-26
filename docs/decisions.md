@@ -111,3 +111,55 @@ most valuable entry in the cache. Implementing this required changing
 the brute-force scan in `lookup()` to track the matched *key* (via
 `self._store.items()`), not just the matched `CacheEntry`, since
 `move_to_end()` needs a key.
+
+## Latency measured inside `Cache`, not in the FastAPI route (2026-08-26)
+
+Lookup timing lives in `Cache.lookup`, not in the `/cache/lookup` handler in
+`app/main.py`. Timing at the route would capture ASGI overhead, pydantic
+validation, and JSON serialization along with the cache work — useful for
+answering "how slow is the endpoint," useless for answering "how slow is the
+cache," which is the question this project is actually asking. Measuring inside
+`Cache` also keeps latency testable without going through HTTP (the same reason
+the hit/miss counters have lived there since increment 1) and means increment
+6's benchmark can read the numbers directly off a `Cache` instance. The cost is
+that the reported figures exclude real overhead a client would experience, so
+they are a lower bound on end-to-end latency, not a measure of it.
+
+## Latency bucketed by outcome, not reported as a single average (2026-08-26)
+
+`Cache.latency` keeps a separate `LatencyStats` for `exact`, `semantic`, and
+`miss` lookups rather than one aggregate figure. The alternative — one mean over
+all lookups — is simpler and produces a number that describes nothing. Measured:
+an exact hit is 0.015 ms, a semantic hit is 23.5 ms, roughly a 1,500x
+difference, because the exact fast path skips the embedding model. An average
+over both (15.6 ms in that sample) matches no actual code path, and it moves
+when the *traffic mix* changes rather than when the cache does — it would
+improve simply from more repeated prompts, and could improve even while the
+semantic path regressed. A statistic that responds to the workload instead of
+the software isn't measuring the software. The bucket key needs no extra
+branching: `result.match_type or "miss"` already distinguishes the three cases.
+`overall` is still reported as a derived sum, since it's the first thing anyone
+asks for, but it's the least informative of the four.
+
+## Mean latency only, no percentiles yet (2026-08-26)
+
+`LatencyStats` stores a `count` and a `total_ms` and divides on demand — O(1)
+memory no matter how many lookups occur. This makes percentiles impossible: p95
+and p99 cannot be recovered from a sum and a count, and they are what production
+latency work usually cares about, since a mean hides a slow tail (99 lookups at
+1 ms plus one at 500 ms averages to a reassuring 6 ms). Getting them requires
+retaining a bounded sample deque or a bucketed histogram, both of which are more
+memory and more code. Deferred because with the handful of lookups a test
+performs, a "p99" is just the slowest single measurement — noise, not signal.
+Increment 6's benchmark will generate enough samples for a tail to actually
+exist, and that's the point at which percentiles start meaning something.
+
+## `max_size` exposed in `/stats` alongside `evictions` (2026-08-26)
+
+The stats response reports `max_size` even though it's configuration rather than
+a measurement, because `evictions` is uninterpretable without it — "47
+evictions" means something very different at capacity 50 than at capacity 5000.
+Reporting the two together lets a reader judge whether the cache is
+appropriately sized without a second source of truth. Minor precedent: `/stats`
+is now a mix of measured state and configuration, which is a small departure
+from it being purely a counter snapshot.

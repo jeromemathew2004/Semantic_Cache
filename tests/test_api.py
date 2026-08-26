@@ -13,6 +13,10 @@ def reset_cache():
     cache._store.clear()
     cache.hits = 0
     cache.misses = 0
+    cache.evictions = 0
+    for stats in cache.latency.values():
+        stats.count = 0
+        stats.total_ms = 0.0
 
 
 client = TestClient(app)
@@ -64,10 +68,30 @@ def test_stats_reflect_put_and_lookup_activity():
     client.post("/cache/lookup", json={"prompt": "hello"})  # hit
     client.post("/cache/lookup", json={"prompt": UNRELATED_PROMPT})  # miss
 
-    response = client.get("/stats")
-    assert response.json() == {
-        "size": 1,
-        "hits": 2,
-        "misses": 1,
-        "hit_rate": 2 / 3,
-    }
+    body = client.get("/stats").json()
+    assert body["size"] == 1
+    assert body["max_size"] == cache.max_size
+    assert body["hits"] == 2
+    assert body["misses"] == 1
+    assert body["hit_rate"] == 2 / 3
+    assert body["evictions"] == 0
+
+
+def test_stats_report_latency_per_outcome_bucket():
+    client.put("/cache", json={"prompt": CAPITAL_PROMPT, "response": "Paris"})
+    client.post("/cache/lookup", json={"prompt": CAPITAL_PROMPT})  # exact
+    client.post("/cache/lookup", json={"prompt": CAPITAL_PARAPHRASE})  # semantic
+    client.post("/cache/lookup", json={"prompt": UNRELATED_PROMPT})  # miss
+
+    latency = client.get("/stats").json()["latency"]
+    assert latency["exact"]["count"] == 1
+    assert latency["semantic"]["count"] == 1
+    assert latency["miss"]["count"] == 1
+    assert latency["overall"]["count"] == 3
+    assert latency["exact"]["mean_ms"] > 0
+
+
+def test_stats_report_null_mean_for_an_unused_latency_bucket():
+    latency = client.get("/stats").json()["latency"]
+    assert latency["exact"]["count"] == 0
+    assert latency["exact"]["mean_ms"] is None

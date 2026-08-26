@@ -3,7 +3,7 @@ from typing import Literal
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-from app.cache import Cache
+from app.cache import Cache, LatencyStats
 
 app = FastAPI()
 cache = Cache()
@@ -25,11 +25,26 @@ class LookupResponse(BaseModel):
     similarity: float | None
 
 
+class LatencyStatsResponse(BaseModel):
+    count: int
+    mean_ms: float | None
+
+
+class LatencyBreakdown(BaseModel):
+    overall: LatencyStatsResponse
+    exact: LatencyStatsResponse
+    semantic: LatencyStatsResponse
+    miss: LatencyStatsResponse
+
+
 class StatsResponse(BaseModel):
     size: int
+    max_size: int
     hits: int
     misses: int
     hit_rate: float
+    evictions: int
+    latency: LatencyBreakdown
 
 
 @app.put("/cache")
@@ -49,11 +64,21 @@ def lookup(request: LookupRequest) -> LookupResponse:
     )
 
 
+def _latency(stats: LatencyStats) -> LatencyStatsResponse:
+    return LatencyStatsResponse(count=stats.count, mean_ms=stats.mean_ms)
+
+
 @app.get("/stats")
 def stats() -> StatsResponse:
     return StatsResponse(
         size=cache.size,
+        max_size=cache.max_size,
         hits=cache.hits,
         misses=cache.misses,
         hit_rate=cache.hit_rate,
+        evictions=cache.evictions,
+        latency=LatencyBreakdown(
+            overall=_latency(cache.overall_latency),
+            **{name: _latency(stats) for name, stats in cache.latency.items()},
+        ),
     )

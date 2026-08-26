@@ -96,3 +96,52 @@ subtlety was that the eviction check has to run only after inserting a
 *new* key, not after every `put()` — an overwrite `put()` on an existing
 key doesn't grow the store, so checking size there would risk evicting
 something on a call that didn't even add anything.
+
+## 2026-08-26 — Increment 4: stats endpoint (hit rate, latency, evictions)
+
+**What:** `GET /stats` now reports `max_size`, `evictions`, and a `latency`
+breakdown alongside the existing `size`/`hits`/`misses`/`hit_rate`. `evictions`
+already existed on `Cache` from increment 3 and just needed wiring through.
+Latency is new: a `LatencyStats` dataclass (a `count` and a `total_ms`, with a
+`mean_ms` property) tracked per outcome in `Cache.latency`, keyed `exact` /
+`semantic` / `miss`, plus a derived `Cache.overall_latency`. The old `lookup()`
+body was renamed `_lookup()` and `lookup()` became a thin wrapper that times the
+call and files the result in the right bucket.
+
+**Why the latency is measured in `Cache`, not the route:** timing inside the
+FastAPI handler would fold in ASGI, pydantic validation, and JSON serialization
+overhead, which measures the web server rather than the cache. Measuring inside
+`Cache` also keeps it testable without HTTP, consistent with how the hit/miss
+counters have worked since increment 1, and gives increment 6's benchmark the
+number it actually wants.
+
+**Why `lookup()` wraps `_lookup()`:** `_lookup()` has four return points. Timing
+it in place would mean repeating a "record the elapsed time" line before each
+one, and the first person to add a fifth branch would forget it. Wrapping means
+there is exactly one place that records, and the bucket falls out of the result
+that already exists — `result.match_type or "miss"` gives the three buckets with
+no extra branching.
+
+**What I learned:** bucketing by outcome turned out to matter far more than I
+expected, and the first real measurement made the case better than the argument
+did. An exact hit takes **0.015 ms**; a semantic hit takes **23.5 ms**. That is
+a ~1,500x gap, because the exact path skips the embedding model entirely — which
+is exactly what increment 2's two-tier design was for, now with a number
+attached rather than a plausible-sounding rationale. The combined average across
+both is 15.6 ms, and that number is actively misleading: no lookup takes 15.6
+ms, and it would drop if traffic shifted toward repeated prompts *without the
+cache getting any faster*. Averaging across a bimodal distribution describes
+neither mode. Wrote that up properly in `concepts/latency-measurement.md`.
+
+The other thing the measurement showed: at v1 scale the embedding call is ~99%
+of a semantic lookup, and the brute-force cosine scan is nearly free. I had
+half-assumed the scan was the expensive part. It isn't, and it won't be for a
+long time — worth remembering before optimizing it.
+
+Also had to fix a test that asserted exact dict equality on the `/stats`
+response body. That assertion style was fine when the response had four fixed
+integer fields, but latency means are wall-clock values that differ every run,
+so it became field-by-field assertions. The latency tests deliberately assert on
+counts and bucket routing only, never on elapsed-time thresholds — a test
+asserting "an exact hit takes under 1 ms" would pass locally and fail on a
+loaded machine for reasons having nothing to do with the code.

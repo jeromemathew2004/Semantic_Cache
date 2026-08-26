@@ -1,3 +1,4 @@
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Literal
@@ -8,12 +9,33 @@ from app.embeddings import Embedder, cosine_similarity, get_default_embedder
 
 SIMILARITY_THRESHOLD = 0.8
 DEFAULT_MAX_SIZE = 1000
+LATENCY_BUCKETS = ("exact", "semantic", "miss")
 
 
 @dataclass
 class CacheEntry:
     response: str
     embedding: np.ndarray
+
+
+@dataclass
+class LatencyStats:
+    """Running total of lookup time for one outcome bucket. Only a count and a
+    sum are kept, so the memory cost doesn't grow with the number of lookups —
+    which also means only the mean is recoverable, not percentiles."""
+
+    count: int = 0
+    total_ms: float = 0.0
+
+    def record(self, elapsed_ms: float) -> None:
+        self.count += 1
+        self.total_ms += elapsed_ms
+
+    @property
+    def mean_ms(self) -> float | None:
+        if self.count == 0:
+            return None
+        return self.total_ms / self.count
 
 
 @dataclass
@@ -41,6 +63,7 @@ class Cache:
         self.evictions = 0
         self.threshold = threshold
         self.max_size = max_size
+        self.latency = {name: LatencyStats() for name in LATENCY_BUCKETS}
 
     def put(self, prompt: str, response: str) -> None:
         is_new_key = prompt not in self._store
@@ -54,6 +77,17 @@ class Cache:
             self.evictions += 1
 
     def lookup(self, prompt: str) -> LookupResult:
+        """Time the lookup and file the result under the bucket it landed in.
+        The timing lives out here, wrapped around ``_lookup``, so there's one
+        place recording it rather than a line at each of ``_lookup``'s four
+        exits."""
+        start = time.perf_counter()
+        result = self._lookup(prompt)
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        self.latency[result.match_type or "miss"].record(elapsed_ms)
+        return result
+
+    def _lookup(self, prompt: str) -> LookupResult:
         exact = self._store.get(prompt)
         if exact is not None:
             self._store.move_to_end(prompt)
@@ -102,3 +136,12 @@ class Cache:
         if total == 0:
             return 0.0
         return self.hits / total
+
+    @property
+    def overall_latency(self) -> LatencyStats:
+        """Every bucket combined. Derived rather than tracked separately so it
+        can't drift out of sync with the per-bucket numbers."""
+        return LatencyStats(
+            count=sum(stats.count for stats in self.latency.values()),
+            total_ms=sum(stats.total_ms for stats in self.latency.values()),
+        )

@@ -68,11 +68,28 @@ returning just the response, as increment 1's `get()` did) exists
 because there's now real information about *how* something matched that
 callers — including the HTTP layer — need to expose.
 
+### `class LatencyStats` (dataclass)
+
+How long lookups took, for one outcome bucket. Holds just two numbers — a
+`count` and a `total_ms` — and exposes `mean_ms` as a property that divides them,
+returning `None` rather than dividing by zero when nothing has been recorded
+(the same "no data is not the same as zero" distinction `hit_rate` handles by
+returning `0.0`, resolved differently here because a mean of `0.0` ms would read
+as "instantaneous" rather than "unmeasured"). `record(elapsed_ms)` adds one
+sample.
+
+Storing a running sum rather than a list of samples is what keeps memory
+constant no matter how many lookups happen, and it's also why only the mean is
+available — percentiles can't be recovered from a sum and a count. See
+`docs/decisions.md` for why that tradeoff was taken for now, and
+`docs/concepts/latency-measurement.md` for what a mean hides.
+
 ### `class Cache`
 
 Holds an `OrderedDict[str, CacheEntry]` (still keyed by exact prompt
 string, for the fast path below) plus `hits`/`misses`/`evictions`
-counters, a `threshold`, a `max_size`, and an injected `_embedder` (an
+counters, a `latency` dict of `LatencyStats` keyed by outcome, a
+`threshold`, a `max_size`, and an injected `_embedder` (an
 `Embedder`; see `app/embeddings.py`). The store is an `OrderedDict`
 instead of a plain `dict` specifically so it can double as the LRU
 recency tracker — `OrderedDict` preserves insertion order and lets that
@@ -102,8 +119,19 @@ list.
   `is_new_key` check matters because an overwrite doesn't grow the
   store, so checking size there could evict something on a call that
   added nothing.
-- **`lookup(prompt)`** — the two-tier search, now with recency
-  side-effects on both branches:
+- **`lookup(prompt)`** — as of increment 4, a thin timing wrapper. It records
+  `time.perf_counter()`, delegates to `_lookup()`, and files the elapsed
+  milliseconds into `self.latency[result.match_type or "miss"]`. That expression
+  is the whole bucketing rule: `match_type` is already `"exact"` or `"semantic"`
+  on a hit and `None` on a miss, so the three buckets fall out of the result
+  object with no extra branching. The timing lives out here rather than inside
+  `_lookup()` because `_lookup()` has four separate `return` statements —
+  recording at each one would be four chances to forget the fifth. `perf_counter`
+  specifically (not `time()` or `monotonic()`) because it's monotonic *and* the
+  highest-resolution clock available, which matters when the fast path completes
+  in ~15 microseconds.
+- **`_lookup(prompt)`** — the actual two-tier search, unchanged from increment 3
+  apart from the rename, with recency side-effects on both branches:
   1. Exact-dict check first (`self._store.get(prompt)`) — `O(1)`. On a
      hit, `self._store.move_to_end(prompt)` marks it as just-used, and
      `similarity` is hardcoded to `1.0` rather than actually computed,
@@ -129,8 +157,22 @@ list.
 - **`size`** / **`hit_rate`** (properties) — unchanged from increment 1.
   `evictions` is a plain counter attribute (like `hits`/`misses`), not a
   property, since nothing derives it from other state.
+- **`overall_latency`** (property) — every bucket's `count` and `total_ms`
+  summed into a fresh `LatencyStats`. Derived on each access rather than
+  maintained as a fourth counter, so it can't drift out of sync with the
+  per-bucket numbers it summarizes. Worth knowing that it's also the least
+  useful of the four figures: it averages across paths that differ by ~1,500x,
+  so it describes no real code path. See `docs/decisions.md`.
 
 **Non-obvious bits:**
+- Latency is bucketed by *outcome* because the exact and semantic paths do
+  genuinely different amounts of work — an exact hit never calls the embedder.
+  Measured: 0.015 ms exact versus 23.5 ms semantic. A single blended average
+  would move with traffic mix rather than with the code, which is why the
+  buckets exist. `docs/concepts/latency-measurement.md` covers this properly.
+- The measurement excludes HTTP overhead by design (it's inside `Cache`, not the
+  route), so it's a lower bound on what a client experiences, not an end-to-end
+  figure.
 - The exact-dict fast path isn't required for *correctness* — the
   brute-force scan alone would still find an identical prompt, since its
   cosine similarity with itself is 1.0 (or numerically indistinguishable
@@ -139,10 +181,6 @@ list.
 - Eviction is entry-count-based, not memory-based — `max_size` limits
   how many prompt→response pairs are stored, not how many bytes they
   take up. See `docs/decisions.md`.
-- `evictions` is tracked now but not yet exposed over HTTP — `GET
-  /stats` in `app/main.py` still only reports `size`/`hits`/`misses`/
-  `hit_rate`. Wiring `evictions` (and latency) into that response is
-  increment 4's job, deliberately left untouched here.
 
 **Connections:** imports `Embedder`, `cosine_similarity`, and
 `get_default_embedder` from `app/embeddings.py`, and `OrderedDict` from
@@ -160,7 +198,8 @@ shared `Cache` instance.
   or multi-tenancy yet (those are later increments). This also means the
   cache's state resets whenever the process restarts.
 - **Pydantic models** (`StoreRequest`, `LookupRequest`, `LookupResponse`,
-  `StatsResponse`) define the exact shape of request/response JSON.
+  `StatsResponse`, and increment 4's `LatencyStatsResponse` /
+  `LatencyBreakdown`) define the exact shape of request/response JSON.
   FastAPI uses these for automatic validation (a malformed body gets
   rejected with a 422 before the route function even runs) and for
   generating the OpenAPI schema — nothing here is decorative.
@@ -183,11 +222,25 @@ shared `Cache` instance.
   increments hit/miss counters), and a request body is also the more
   natural way to send an arbitrarily long prompt string than a query
   parameter.
-- **`GET /stats`** (`stats`) — read-only snapshot of the cache's counters,
-  assembled fresh from `cache.size` / `cache.hits` / `cache.misses` /
-  `cache.hit_rate` on every call (nothing is cached or precomputed).
+- **`GET /stats`** (`stats`) — read-only snapshot, assembled fresh on every call
+  (nothing is cached or precomputed). As of increment 4 it reports `size`,
+  `max_size`, `hits`, `misses`, `hit_rate`, `evictions`, and a nested `latency`
+  object with `overall` / `exact` / `semantic` / `miss`, each carrying a `count`
+  and a `mean_ms` (`null` when that bucket has seen no lookups). `max_size` is
+  configuration rather than measurement, included because `evictions` can't be
+  interpreted without knowing the capacity it's relative to.
+  - **`LatencyBreakdown` names its four buckets as explicit fields** rather than
+    being a `dict[str, LatencyStatsResponse]`. Both work, but a dict serializes
+    to `additionalProperties` in the OpenAPI schema, which tells a reader of
+    `/docs` nothing about which keys actually exist. For an endpoint whose only
+    job is being read, the four named fields are the better documentation.
+  - **`_latency()`** is a small module-level helper converting a `Cache`-side
+    `LatencyStats` dataclass into its `LatencyStatsResponse` pydantic
+    counterpart — the same dataclass-to-model mirroring `LookupResult` →
+    `LookupResponse` already does, factored out because it's applied four times.
 
-**Connections:** imports `Cache` from `app.cache`. Imported by
+**Connections:** imports `Cache` and `LatencyStats` from `app.cache` (the
+latter only as a type annotation for the `_latency()` helper). Imported by
 `tests/test_api.py` (`from app.main import app, cache`) — the test module
 reaches into the same module-level `cache` object to reset it between
 tests, since otherwise state would leak across test functions.
@@ -195,4 +248,8 @@ tests, since otherwise state would leak across test functions.
 **Non-obvious bit:** because `cache` is a module-level singleton, tests
 that hit the API (`tests/test_api.py`) must reset it themselves between
 tests (see that file's `reset_cache` fixture) — there's no per-request
-isolation built into the app itself.
+isolation built into the app itself. That fixture has to grow every time
+`Cache` gains state: increment 4 added `evictions` and the three
+`LatencyStats` buckets to it. A `Cache.reset_stats()` method would shrink the
+fixture, but it would be production code with only test callers, so the
+fixture reaches into the attributes directly instead.

@@ -146,3 +146,74 @@ def test_evictions_counter_increments_once_per_eviction():
     cache.put("c", "3")  # evicts "b"
     assert cache.evictions == 2
     assert cache.size == 1
+
+
+# Latency is asserted on counts and bucket routing only — never on wall-clock
+# thresholds, which would fail on a loaded machine for reasons unrelated to
+# the code under test.
+
+
+def test_exact_hit_records_latency_in_exact_bucket():
+    cache = Cache()
+    cache.put("hello", "world")
+    cache.lookup("hello")
+    assert cache.latency["exact"].count == 1
+    assert cache.latency["semantic"].count == 0
+    assert cache.latency["miss"].count == 0
+
+
+def test_semantic_hit_records_latency_in_semantic_bucket():
+    cache = Cache()
+    cache.put(CAPITAL_PROMPT, "Paris")
+    cache.lookup(CAPITAL_PARAPHRASE)
+    assert cache.latency["semantic"].count == 1
+    assert cache.latency["exact"].count == 0
+    assert cache.latency["miss"].count == 0
+
+
+def test_miss_records_latency_in_miss_bucket():
+    cache = Cache()
+    cache.put(CAPITAL_PROMPT, "Paris")
+    cache.lookup(UNRELATED_PROMPT)
+    assert cache.latency["miss"].count == 1
+    assert cache.latency["exact"].count == 0
+    assert cache.latency["semantic"].count == 0
+
+
+def test_miss_on_empty_cache_still_records_latency():
+    cache = Cache()
+    cache.lookup("nope")
+    assert cache.latency["miss"].count == 1
+
+
+def test_mean_ms_is_none_for_a_bucket_with_no_lookups():
+    cache = Cache()
+    assert cache.latency["exact"].mean_ms is None
+    assert cache.overall_latency.mean_ms is None
+
+
+def test_mean_ms_is_positive_once_a_lookup_is_recorded():
+    cache = Cache()
+    cache.put("hello", "world")
+    cache.lookup("hello")
+    assert cache.latency["exact"].mean_ms > 0
+
+
+def test_overall_latency_counts_every_bucket():
+    cache = Cache()
+    cache.put(CAPITAL_PROMPT, "Paris")
+    cache.lookup(CAPITAL_PROMPT)  # exact
+    cache.lookup(CAPITAL_PARAPHRASE)  # semantic
+    cache.lookup(UNRELATED_PROMPT)  # miss
+    assert cache.overall_latency.count == 3
+    assert all(cache.latency[bucket].count == 1 for bucket in cache.latency)
+
+
+def test_timing_wrapper_does_not_change_lookup_result():
+    cache = Cache()
+    cache.put("hello", "world")
+    result = cache.lookup("hello")
+    assert result.hit is True
+    assert result.response == "world"
+    assert result.match_type == "exact"
+    assert result.similarity == 1.0
