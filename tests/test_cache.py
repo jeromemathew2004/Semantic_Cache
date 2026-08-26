@@ -89,3 +89,60 @@ def test_semantic_miss_on_unrelated_prompt():
     # best similarity found is still reported, just below threshold
     assert result.similarity is not None
     assert result.similarity < cache.threshold
+
+
+def test_eviction_removes_least_recently_used_entry():
+    cache = Cache(max_size=2)
+    cache.put("a", "1")
+    cache.put("b", "2")
+    cache.put("c", "3")  # over capacity: "a" is oldest, never touched again
+    assert cache.size == 2
+    assert "a" not in cache._store
+    assert "b" in cache._store
+    assert "c" in cache._store
+    assert cache.evictions == 1
+
+
+def test_exact_lookup_refreshes_recency_and_protects_from_eviction():
+    cache = Cache(max_size=2)
+    cache.put("a", "1")
+    cache.put("b", "2")
+    cache.lookup("a")  # "a" is now MRU, "b" becomes the oldest
+    cache.put("c", "3")  # should evict "b", not "a"
+    assert "a" in cache._store
+    assert "b" not in cache._store
+    assert "c" in cache._store
+
+
+def test_semantic_hit_refreshes_recency_and_protects_from_eviction():
+    cache = Cache(max_size=2)
+    cache.put(CAPITAL_PROMPT, "Paris")
+    cache.put(UNRELATED_PROMPT, "cake")  # CAPITAL_PROMPT is now the oldest
+
+    result = cache.lookup(CAPITAL_PARAPHRASE)  # semantic hit on CAPITAL_PROMPT's entry
+    assert result.hit is True
+    assert result.match_type == "semantic"
+
+    cache.put("a new unrelated prompt", "response")  # over capacity now
+    assert CAPITAL_PROMPT in cache._store  # protected: refreshed by the semantic hit
+    assert UNRELATED_PROMPT not in cache._store  # evicted: was the true oldest
+
+
+def test_overwrite_does_not_evict_or_grow_or_count_as_eviction():
+    cache = Cache(max_size=2)
+    cache.put("a", "1")
+    cache.put("b", "2")
+    cache.put("a", "updated")  # overwrite, not a new key
+    assert cache.size == 2
+    assert cache.lookup("a").response == "updated"
+    assert "b" in cache._store
+    assert cache.evictions == 0
+
+
+def test_evictions_counter_increments_once_per_eviction():
+    cache = Cache(max_size=1)
+    cache.put("a", "1")
+    cache.put("b", "2")  # evicts "a"
+    cache.put("c", "3")  # evicts "b"
+    assert cache.evictions == 2
+    assert cache.size == 1

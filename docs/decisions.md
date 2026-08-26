@@ -72,3 +72,42 @@ the matching logic that's supposed to stay stable. The injection point
 is a single-method protocol, not a config system or plugin registry —
 enough indirection to make the swap a new class, not a rewrite, without
 building machinery nothing has asked for yet.
+
+## LRU via `OrderedDict`, not a hand-rolled linked list (2026-08-26)
+
+`Cache._store` is a `collections.OrderedDict` rather than a plain `dict`
+plus a separate doubly-linked list tracking access order (the textbook
+"implement LRU from scratch" approach). `OrderedDict` already maintains
+insertion order internally and exposes `move_to_end()` and
+`popitem(last=False)`, both O(1) — exactly the two primitives an LRU
+needs (mark-as-recently-used, evict-oldest). Writing a manual linked
+list on top of a hash map would be reimplementing what `OrderedDict`
+already does correctly, for no benefit at v1 scale. This isn't "import a
+cache library" (per `CLAUDE.md`) — `OrderedDict` is a general-purpose
+stdlib container with no eviction policy of its own; the LRU policy
+itself (when to evict, what counts as "used") is still implemented here.
+
+## Capacity is a count of entries, not memory size (2026-08-26)
+
+`max_size` bounds the number of stored prompt→response pairs, not bytes
+of memory. The alternative — capping total memory (response text size +
+embedding vector size) — is more accurate to what actually matters (an
+OOM risk), but requires estimating per-entry memory cost, which varies
+with response length and isn't worth guessing at before real workload
+data exists (increment 6). Count-based capacity is simpler, predictable
+in tests, and consistent with `SIMILARITY_THRESHOLD`'s precedent:
+default to something reasonable now, revisit with real measurements
+later.
+
+## Semantic hits refresh LRU recency, same as exact hits (2026-08-26)
+
+A cache entry counts as "used" — and is protected from eviction — when
+it's returned via a semantic (paraphrase) hit, not only an exact-string
+hit. The alternative (only exact hits refresh recency) is simpler to
+reason about, but would undermine the semantic layer's purpose: an entry
+being hit constantly through paraphrases but never the identical string
+would still look "cold" and get evicted, even though it's clearly the
+most valuable entry in the cache. Implementing this required changing
+the brute-force scan in `lookup()` to track the matched *key* (via
+`self._store.items()`), not just the matched `CacheEntry`, since
+`move_to_end()` needs a key.

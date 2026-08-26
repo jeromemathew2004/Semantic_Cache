@@ -69,3 +69,30 @@ reused for manual testing, silently serving increment 1's response shape
 underneath curl requests meant for the new code. Killing by PID via
 `taskkill` — not by shell job number — is the reliable way to actually
 stop a background dev server across tool calls.
+
+## 2026-08-26 — Increment 3: LRU eviction
+
+**What:** `Cache._store` changed from a plain `dict` to
+`collections.OrderedDict`. `Cache.__init__` gained a `max_size` parameter
+(default `DEFAULT_MAX_SIZE = 1000`). `put()` on a genuinely new key
+checks size after inserting and, if now over `max_size`, evicts the
+oldest entry via `popitem(last=False)` and increments a new `evictions`
+counter. Both `put()` and `lookup()` (on exact *and* semantic hits) call
+`move_to_end()` on the key involved, so "recently used" means recently
+written *or* read, not just written.
+
+**Why semantic hits also refresh recency:** the whole point of the
+semantic layer is treating a paraphrase as equivalent to the prompt that
+was actually stored. If only exact hits counted as "used," an entry
+being hit constantly through paraphrases but never the identical string
+would still get evicted as if nobody wanted it — directly undermining
+why the semantic matching exists in the first place.
+
+**What I learned:** `OrderedDict` makes this almost free to implement
+correctly — `move_to_end()` and `popitem(last=False)` are both O(1), so
+there was no need to hand-roll a doubly-linked list around the dict the
+way a from-scratch LRU implementation usually requires. The one real
+subtlety was that the eviction check has to run only after inserting a
+*new* key, not after every `put()` — an overwrite `put()` on an existing
+key doesn't grow the store, so checking size there would risk evicting
+something on a call that didn't even add anything.

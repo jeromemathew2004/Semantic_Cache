@@ -53,8 +53,9 @@ source ever changes, this is the one file that needs a new class.
 
 ## `app/cache.py`
 
-**Purpose:** the cache itself — matching logic and bookkeeping, kept
-separate from both the HTTP layer and the embedding implementation.
+**Purpose:** the cache itself — matching logic, LRU eviction, and
+bookkeeping, kept separate from both the HTTP layer and the embedding
+implementation.
 
 ### `class CacheEntry` and `class LookupResult` (dataclasses)
 
@@ -69,49 +70,84 @@ callers — including the HTTP layer — need to expose.
 
 ### `class Cache`
 
-Holds a `dict[str, CacheEntry]` (still keyed by exact prompt string, for
-the fast path below) plus `hits`/`misses` counters, a `threshold`, and an
-injected `_embedder` (an `Embedder`; see `app/embeddings.py`).
+Holds an `OrderedDict[str, CacheEntry]` (still keyed by exact prompt
+string, for the fast path below) plus `hits`/`misses`/`evictions`
+counters, a `threshold`, a `max_size`, and an injected `_embedder` (an
+`Embedder`; see `app/embeddings.py`). The store is an `OrderedDict`
+instead of a plain `dict` specifically so it can double as the LRU
+recency tracker — `OrderedDict` preserves insertion order and lets that
+order be rearranged in O(1), which is exactly what "least recently used"
+needs. See `docs/decisions.md` for why this over a hand-rolled linked
+list.
 
-- **`__init__(embedder=None, threshold=SIMILARITY_THRESHOLD)`** — if no
-  embedder is passed, falls back to the shared
-  `get_default_embedder()` singleton rather than constructing a new one,
-  so creating many `Cache()` instances (as the test suite does) doesn't
-  reload the model each time. `threshold` defaults to the module
-  constant `SIMILARITY_THRESHOLD = 0.8` (a placeholder — see
-  `docs/decisions.md`) but is overridable per instance.
+- **`__init__(embedder=None, threshold=SIMILARITY_THRESHOLD,
+  max_size=DEFAULT_MAX_SIZE)`** — if no embedder is passed, falls back
+  to the shared `get_default_embedder()` singleton rather than
+  constructing a new one, so creating many `Cache()` instances (as the
+  test suite does) doesn't reload the model each time. `threshold`
+  defaults to `SIMILARITY_THRESHOLD = 0.8` and `max_size` defaults to
+  `DEFAULT_MAX_SIZE = 1000` — both explicit, documented placeholders
+  (see `docs/decisions.md`), not tuned values, and both overridable per
+  instance (tests use small `max_size` values like `1` or `2` to
+  exercise eviction without writing hundreds of entries).
 - **`put(prompt, response)`** — embeds the prompt via `self._embedder`
-  and stores a `CacheEntry`. Still overwrite-on-duplicate, same as
-  increment 1 (dict assignment does this for free).
-- **`lookup(prompt)`** — the two-tier search:
-  1. Exact-dict check first (`self._store.get(prompt)`) — `O(1)`, and
-     if it hits, `similarity` is hardcoded to `1.0` rather than actually
-     computed, since there's nothing to compute (the string matched a
-     stored string). This also means an exact-match lookup never calls
-     the embedder at all.
+  and stores a `CacheEntry`. Still overwrite-on-duplicate (dict
+  assignment does this for free), but now also calls
+  `self._store.move_to_end(prompt)` unconditionally, so a `put()` —
+  whether it's a fresh key or an overwrite — always marks that key as
+  most-recently-used. Eviction is checked *only* when the key was new
+  (`is_new_key`, captured before the insert): if the store is now over
+  `max_size`, `self._store.popitem(last=False)` removes the oldest
+  (least-recently-used) entry and `self.evictions` is incremented. The
+  `is_new_key` check matters because an overwrite doesn't grow the
+  store, so checking size there could evict something on a call that
+  added nothing.
+- **`lookup(prompt)`** — the two-tier search, now with recency
+  side-effects on both branches:
+  1. Exact-dict check first (`self._store.get(prompt)`) — `O(1)`. On a
+     hit, `self._store.move_to_end(prompt)` marks it as just-used, and
+     `similarity` is hardcoded to `1.0` rather than actually computed,
+     since there's nothing to compute (the string matched a stored
+     string). This also means an exact-match lookup never calls the
+     embedder at all.
   2. If no exact match and the store isn't empty, embeds the query
-     *once* and brute-force-scans every stored `CacheEntry`, computing
+     *once* and brute-force-scans every stored `(key, CacheEntry)` pair
+     (iterating `.items()`, not just `.values()`, specifically so the
+     *key* of the best match is available afterward), computing
      `cosine_similarity` against each and keeping the best. If the best
-     score is `>= self.threshold`, it's a `"semantic"` hit; otherwise a
-     miss — but the best score found is still returned as `similarity`
-     even on a miss, so a caller can see *how close* the nearest entry
-     was, not just that nothing matched.
+     score is `>= self.threshold`, it's a `"semantic"` hit —
+     `self._store.move_to_end(best_key)` marks the *matched entry*
+     (not the query string, which isn't a key) as just-used. Otherwise
+     it's a miss — the best score found is still returned as
+     `similarity` even on a miss, so a caller can see *how close* the
+     nearest entry was, but a miss never touches recency, since nothing
+     was actually used.
   Every branch updates `hits` or `misses` exactly once, same principle
   as increment 1's `get()` (bookkeeping lives in one place, can't be
-  forgotten by a caller).
+  forgotten by a caller). Semantic hits refreshing recency (not just
+  exact hits) is deliberate — see `docs/decisions.md` for why.
 - **`size`** / **`hit_rate`** (properties) — unchanged from increment 1.
+  `evictions` is a plain counter attribute (like `hits`/`misses`), not a
+  property, since nothing derives it from other state.
 
-**Non-obvious bit:** the exact-dict fast path isn't required for
-*correctness* — the brute-force scan alone would still find an
-identical prompt, since its cosine similarity with itself is 1.0 (or
-numerically indistinguishable from it). It exists purely to skip paying
-for an embedding call and an `O(n)` scan on every repeated exact prompt.
-See `docs/decisions.md` for the full tradeoff.
+**Non-obvious bits:**
+- The exact-dict fast path isn't required for *correctness* — the
+  brute-force scan alone would still find an identical prompt, since its
+  cosine similarity with itself is 1.0 (or numerically indistinguishable
+  from it). It exists purely to skip paying for an embedding call and an
+  `O(n)` scan on every repeated exact prompt.
+- Eviction is entry-count-based, not memory-based — `max_size` limits
+  how many prompt→response pairs are stored, not how many bytes they
+  take up. See `docs/decisions.md`.
+- `evictions` is tracked now but not yet exposed over HTTP — `GET
+  /stats` in `app/main.py` still only reports `size`/`hits`/`misses`/
+  `hit_rate`. Wiring `evictions` (and latency) into that response is
+  increment 4's job, deliberately left untouched here.
 
 **Connections:** imports `Embedder`, `cosine_similarity`, and
-`get_default_embedder` from `app/embeddings.py`. Imported by
-`app/main.py` (`from app.cache import Cache`) and directly by
-`tests/test_cache.py`.
+`get_default_embedder` from `app/embeddings.py`, and `OrderedDict` from
+the stdlib `collections`. Imported by `app/main.py` (`from app.cache
+import Cache`) and directly by `tests/test_cache.py`.
 
 ## `app/main.py`
 

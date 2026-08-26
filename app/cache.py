@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Literal
 
@@ -6,6 +7,7 @@ import numpy as np
 from app.embeddings import Embedder, cosine_similarity, get_default_embedder
 
 SIMILARITY_THRESHOLD = 0.8
+DEFAULT_MAX_SIZE = 1000
 
 
 @dataclass
@@ -23,25 +25,38 @@ class LookupResult:
 
 
 class Cache:
-    """Exact-match + brute-force semantic-match in-memory prompt cache."""
+    """Exact-match + brute-force semantic-match in-memory prompt cache, with
+    least-recently-used eviction once it grows past ``max_size`` entries."""
 
     def __init__(
-        self, embedder: Embedder | None = None, threshold: float = SIMILARITY_THRESHOLD
+        self,
+        embedder: Embedder | None = None,
+        threshold: float = SIMILARITY_THRESHOLD,
+        max_size: int = DEFAULT_MAX_SIZE,
     ) -> None:
-        self._store: dict[str, CacheEntry] = {}
+        self._store: OrderedDict[str, CacheEntry] = OrderedDict()
         self._embedder = embedder if embedder is not None else get_default_embedder()
         self.hits = 0
         self.misses = 0
+        self.evictions = 0
         self.threshold = threshold
+        self.max_size = max_size
 
     def put(self, prompt: str, response: str) -> None:
+        is_new_key = prompt not in self._store
         self._store[prompt] = CacheEntry(
             response=response, embedding=self._embedder.embed(prompt)
         )
+        self._store.move_to_end(prompt)
+
+        if is_new_key and len(self._store) > self.max_size:
+            self._store.popitem(last=False)
+            self.evictions += 1
 
     def lookup(self, prompt: str) -> LookupResult:
         exact = self._store.get(prompt)
         if exact is not None:
+            self._store.move_to_end(prompt)
             self.hits += 1
             return LookupResult(
                 response=exact.response, hit=True, match_type="exact", similarity=1.0
@@ -52,15 +67,18 @@ class Cache:
             return LookupResult(response=None, hit=False, match_type=None, similarity=None)
 
         query_embedding = self._embedder.embed(prompt)
+        best_key = None
         best_entry = None
         best_similarity = -1.0
-        for entry in self._store.values():
+        for key, entry in self._store.items():
             similarity = cosine_similarity(query_embedding, entry.embedding)
             if similarity > best_similarity:
                 best_similarity = similarity
+                best_key = key
                 best_entry = entry
 
         if best_similarity >= self.threshold:
+            self._store.move_to_end(best_key)
             self.hits += 1
             return LookupResult(
                 response=best_entry.response,
