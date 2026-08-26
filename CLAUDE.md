@@ -16,6 +16,10 @@ existing projects: mini-vllm (inference engine), PaperLab (RAG/retrieval).
   multi-tenant isolation. Brute-force cosine similarity is fine for v1.
 - If I ask "why" about a design choice, give the real tradeoff, not just
   a justification for what you already built.
+- After implementing each increment, update the docs described below
+  (build-log.md, decisions.md, concepts/ if a new theory topic came up,
+  architecture.md) without being asked or reminded — this is part of
+  finishing the increment, not a separate step.
 
 ## Build plan
 
