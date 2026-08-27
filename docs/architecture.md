@@ -46,9 +46,12 @@ doesn't depend on which embedding model produced the vectors.
   tests, which construct many `Cache()` instances in one process).
 - **`cosine_similarity(a, b)`** — the raw formula (`dot(a, b) /
   (‖a‖ × ‖b‖)`), implemented by hand with `numpy` rather than calling a
-  library's built-in distance function. See
-  `docs/concepts/cosine-similarity.md` for why this formula and not
-  Euclidean distance.
+  library's built-in distance function. Cosine rather than Euclidean
+  distance because embedding models constrain vector *direction* but not
+  *magnitude*: a longer sentence can produce a longer vector than a
+  near-synonymous short one, and Euclidean distance would read that length
+  difference as a difference in meaning. Cosine ignores magnitude entirely
+  and measures only the angle.
 
 **Non-obvious bit:** `get_default_embedder()` mutates a module-level
 global (`_default_embedder`) the first time it's called. This is the
@@ -90,9 +93,10 @@ sample.
 
 Storing a running sum rather than a list of samples is what keeps memory
 constant no matter how many lookups happen, and it's also why only the mean is
-available — percentiles can't be recovered from a sum and a count. See
-`docs/decisions.md` for why that tradeoff was taken for now, and
-`docs/concepts/latency-measurement.md` for what a mean hides.
+available — percentiles can't be recovered from a sum and a count, which
+matters because a mean hides a slow tail (99 lookups at 1 ms plus one at
+500 ms averages to a reassuring 6 ms). See `docs/decisions.md` for why that
+tradeoff was taken for now.
 
 ### `class Cache`
 
@@ -202,7 +206,8 @@ list.
   genuinely different amounts of work — an exact hit never calls the embedder.
   Measured: 0.015 ms exact versus 23.5 ms semantic. A single blended average
   would move with traffic mix rather than with the code, which is why the
-  buckets exist. `docs/concepts/latency-measurement.md` covers this properly.
+  buckets exist — a statistic that responds to the workload instead of the
+  software isn't measuring the software.
 - The measurement excludes HTTP overhead by design (it's inside `Cache`, not the
   route), so it's a lower bound on what a client experiences, not an end-to-end
   figure.
@@ -226,6 +231,57 @@ list.
 `get_default_embedder` from `app/embeddings.py`, and `OrderedDict` from
 the stdlib `collections`. Imported by `app/main.py` (`from app.cache
 import Cache`) and directly by `tests/test_cache.py`.
+
+## `app/llm.py`
+
+**Purpose:** the only place that knows how to call a language model. Shaped
+deliberately like `app/embeddings.py` — a `Protocol` for the contract, one
+concrete implementation — so that the rest of the project depends on "something
+that turns a prompt into text" rather than on Ollama.
+
+- **`LLMProvider`** (a `typing.Protocol`) — `name: str` and
+  `call(prompt) -> str`. Nothing in it is Ollama-specific: no host, no endpoint
+  path, no `stream` flag, no model-pull semantics. That absence is the whole
+  point — an `OpenAIProvider` or `AnthropicProvider` is a new class that sets
+  `name` and implements `call`, with no change to the protocol or its callers.
+  `name` exists so callers can report which model produced an answer (the demo
+  prints it), mirroring `Embedder.name`.
+- **`class LLMError`** — raised for any failure to get a completion.
+  Deliberately *not* named after Ollama: a caller handling "the LLM didn't
+  answer" shouldn't have to catch a provider-specific exception, or change its
+  `except` clause when the provider is swapped.
+- **`class OllamaProvider`** — posts to `{host}/api/generate` with
+  `{"model", "prompt", "stream": False}` and returns the `response` field.
+  Configuration resolves **constructor argument → environment variable
+  (`SEMCACHE_LLM_MODEL`, `SEMCACHE_LLM_HOST`) → module default**, which is what
+  lets the same script run against a different model with no code change.
+  Defaults are `llama3.2:1b` (fast, for iteration) and
+  `http://localhost:11434`; the timeout defaults to 120 s because a 3B model on
+  CPU genuinely takes tens of seconds and a stingy default would look like a
+  bug. Connection, timeout and HTTP-status failures are each translated into an
+  `LLMError` carrying an actionable message — a refused connection says "Is it
+  running?", since that is overwhelmingly the most common failure.
+
+**Non-obvious bits:**
+- `"stream": False` is load-bearing. Ollama streams newline-delimited JSON by
+  default, so without it the response body is fragments rather than one object.
+  There's a test asserting the flag is actually sent.
+- The `client` constructor parameter exists for tests: `tests/test_llm.py`
+  injects an `httpx.MockTransport` so request-building and error translation are
+  exercised on machines with no Ollama running.
+- **There is no `get_default_provider()` singleton**, and that divergence from
+  `app/embeddings.py` is deliberate. That module caches its embedder because
+  loading model weights costs seconds; constructing a provider costs an
+  `httpx.Client`. A cache here would freeze the resolved model name at first
+  construction and silently ignore a later env-var change. See
+  `docs/decisions.md`.
+- `httpx` was already a dependency (FastAPI's `TestClient` uses it), so this
+  increment added none.
+
+**Connections:** imports only `httpx` and `os`. Used by
+`examples/live_demo.py` and `tests/test_llm.py`. Notably **not** imported by
+`app/cache.py` or `app/main.py` — the cache still knows nothing about where
+responses come from, and the service has no generate-on-miss endpoint.
 
 ## `app/main.py`
 
@@ -410,57 +466,6 @@ and the corpus from `benchmarks/workload.py`. Inserts the repository root on
 `sys.path` so `app` resolves when the file is run directly as a script. Nothing
 imports it.
 
-## `app/llm.py`
-
-**Purpose:** the only place that knows how to call a language model. Shaped
-deliberately like `app/embeddings.py` — a `Protocol` for the contract, one
-concrete implementation — so that the rest of the project depends on "something
-that turns a prompt into text" rather than on Ollama.
-
-- **`LLMProvider`** (a `typing.Protocol`) — `name: str` and
-  `call(prompt) -> str`. Nothing in it is Ollama-specific: no host, no endpoint
-  path, no `stream` flag, no model-pull semantics. That absence is the whole
-  point — an `OpenAIProvider` or `AnthropicProvider` is a new class that sets
-  `name` and implements `call`, with no change to the protocol or its callers.
-  `name` exists so callers can report which model produced an answer (the demo
-  prints it), mirroring `Embedder.name`.
-- **`class LLMError`** — raised for any failure to get a completion.
-  Deliberately *not* named after Ollama: a caller handling "the LLM didn't
-  answer" shouldn't have to catch a provider-specific exception, or change its
-  `except` clause when the provider is swapped.
-- **`class OllamaProvider`** — posts to `{host}/api/generate` with
-  `{"model", "prompt", "stream": False}` and returns the `response` field.
-  Configuration resolves **constructor argument → environment variable
-  (`SEMCACHE_LLM_MODEL`, `SEMCACHE_LLM_HOST`) → module default**, which is what
-  lets the same script run against a different model with no code change.
-  Defaults are `llama3.2:1b` (fast, for iteration) and
-  `http://localhost:11434`; the timeout defaults to 120 s because a 3B model on
-  CPU genuinely takes tens of seconds and a stingy default would look like a
-  bug. Connection, timeout and HTTP-status failures are each translated into an
-  `LLMError` carrying an actionable message — a refused connection says "Is it
-  running?", since that is overwhelmingly the most common failure.
-
-**Non-obvious bits:**
-- `"stream": False` is load-bearing. Ollama streams newline-delimited JSON by
-  default, so without it the response body is fragments rather than one object.
-  There's a test asserting the flag is actually sent.
-- The `client` constructor parameter exists for tests: `tests/test_llm.py`
-  injects an `httpx.MockTransport` so request-building and error translation are
-  exercised on machines with no Ollama running.
-- **There is no `get_default_provider()` singleton**, and that divergence from
-  `app/embeddings.py` is deliberate. That module caches its embedder because
-  loading model weights costs seconds; constructing a provider costs an
-  `httpx.Client`. A cache here would freeze the resolved model name at first
-  construction and silently ignore a later env-var change. See
-  `docs/decisions.md`.
-- `httpx` was already a dependency (FastAPI's `TestClient` uses it), so this
-  increment added none.
-
-**Connections:** imports only `httpx` and `os`. Used by
-`examples/live_demo.py` and `tests/test_llm.py`. Notably **not** imported by
-`app/cache.py` or `app/main.py` — the cache still knows nothing about where
-responses come from, and the service has no generate-on-miss endpoint.
-
 ## `examples/live_demo.py`
 
 **Purpose:** demonstrate a cache hit against a real LLM, with measured numbers
@@ -504,3 +509,65 @@ breakdown for both and the resulting speedup.
 and `LLMError` / `LLMProvider` / `OllamaProvider` from `app.llm`. Inserts the
 repository root on `sys.path` so `app` resolves when run directly as a script,
 the same as `benchmarks/run_benchmark.py`. Nothing imports it.
+
+## `tests/`
+
+Four modules, 54 tests, none of which require Ollama, a network connection, or a
+running server. They *do* load the real embedding model once per session — that
+is deliberate (see below) and is why the suite takes ~30 s rather than being
+instant.
+
+### `tests/test_cache.py`
+
+The largest module: exact and semantic matching, hit/miss bookkeeping,
+overwrite-on-duplicate, LRU eviction ordering, and the increment 4 latency
+buckets. Drives `Cache` directly with no HTTP involved, which is why these tests
+survived unchanged when the storage went from `dict` to `OrderedDict` and when
+`get()` became `lookup()`.
+
+**Non-obvious bit:** the paraphrase tests use real `sentence-transformers`
+vectors rather than mocks. A test asserting that "What is the capital of
+France?" and "What's the capital city of France?" score above the threshold is a
+genuine check on the matching logic; with faked vectors it would only assert
+that a mock returns what it was told to. The cost is the model load, and it is
+worth paying.
+
+**Latency tests assert on counts and bucket routing only** — never on
+wall-clock thresholds. A test asserting "an exact hit takes under 1 ms" passes
+locally and fails on a loaded CI box for reasons unrelated to the code.
+
+### `tests/test_api.py`
+
+The same behaviours through FastAPI's `TestClient`, plus the `/stats` response
+shape and the startup/shutdown snapshot round trip.
+
+**Non-obvious bits:** `client = TestClient(app)` is built at module level, and
+`TestClient` only runs lifespan handlers when used as a context manager — so
+these tests never trigger startup or shutdown, which is precisely what stops
+every test run from reading and writing snapshot files as a side effect. The one
+test that does exercise lifespan opts in with `with TestClient(app) as ...` and
+redirects `SNAPSHOT_PATH` to a `tmp_path` first. The autouse `reset_cache`
+fixture exists because `app.main.cache` is a module-level singleton with no
+per-request isolation; it has to grow whenever `Cache` gains state.
+
+### `tests/test_persistence.py`
+
+Snapshot round trips: entries, exact embedding values, `float32` dtype, and LRU
+ordering all surviving save/load — the ordering test reloads and then writes
+past capacity, asserting the pre-snapshot oldest entry is the one evicted. Also
+every rejection path: missing file, unparseable JSON, wrong schema version,
+mismatched embedding model, wrong-length vector, and the guarantee that a failed
+load leaves existing entries untouched. Uses `tmp_path` throughout, so no test
+ever writes a snapshot into the repository.
+
+### `tests/test_llm.py`
+
+Config precedence (constructor argument beats `SEMCACHE_LLM_MODEL` beats the
+module default), request body construction, and the translation of connection,
+timeout and HTTP-status failures into `LLMError`.
+
+**Non-obvious bit:** these never touch the network. `httpx.MockTransport` is
+injected through `OllamaProvider(client=...)`, so the real request-building and
+error-handling code runs against a stub. That is the reason the suite passes on
+a machine with no Ollama installed, and the reason the `client` parameter exists
+at all.

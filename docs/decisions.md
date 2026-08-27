@@ -208,8 +208,8 @@ sounds useful until you consider what the numbers would then mean: a latency
 mean spanning several process lifetimes — quite possibly several *code*
 versions — summarizes a population that no longer exists. That's precisely the
 "a statistic that responds to the workload instead of the software" problem
-recorded in the increment 4 decisions and `concepts/latency-measurement.md`, so
-building it in deliberately would be inconsistent. `size: 1000, hits: 0` is an
+recorded in the increment 4 decisions, so building it in deliberately would be
+inconsistent. `size: 1000, hits: 0` is an
 honest description of a freshly reloaded process.
 
 ## Snapshots carry embedding-model identity and are refused on mismatch (2026-08-27)
@@ -287,8 +287,10 @@ monotonically as the threshold falls — 89% at 0.50 versus 79% at 0.90 — so a
 hit rate quoted alone can be set to whatever number the author prefers by
 loosening the threshold. Because the workload is curated, ground truth comes
 free (every prompt's cluster is known by construction), so measuring precision
-costs nothing beyond encoding the cluster ID in each stored response. See
-`concepts/precision-and-recall.md`.
+costs nothing beyond encoding the cluster ID in each stored response. The two
+errors are not symmetric: a false negative costs money (an avoidable LLM call)
+while a false positive costs correctness (a confidently wrong answer), which is
+why the report never shows one number without the other.
 
 ## Measured: 0.70 outperforms the 0.80 threshold, not yet adopted (2026-08-27)
 
@@ -385,3 +387,19 @@ introducing a real hazard — the first construction would freeze the resolved
 model name, and a later change to `SEMCACHE_LLM_MODEL` would be silently
 ignored. Consistency with a neighbouring module is worth something, but not when
 the reason behind the pattern doesn't apply.
+
+## README leads with measurements and states its limits explicitly (2026-08-27)
+
+Two editorial choices in `README.md`, both deliberate. First, the measured
+results appear before the description of what the project is: the live-demo
+speedups, the benchmark hit rate, and the per-path latency split are things this
+repository can demonstrate on demand, and they are more informative than another
+paragraph asserting that caching is fast. Second, there is a "What this is not"
+section covering single-process scope, brute-force O(n) search, the untuned
+threshold, snapshot-only durability, absent auth, and the self-perpetuating
+false-positive problem. The alternative — a README that only lists strengths —
+reads better at a glance and is worse in every other respect, particularly for a
+semantic cache, where the ability to return a *wrong* answer is the property
+that separates it from an exact-match cache and therefore the first thing a
+reader should be told. Every limitation listed links onward to
+`future-work/`, so the section reads as scoping rather than apology.

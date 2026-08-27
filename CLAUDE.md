@@ -17,9 +17,8 @@ existing projects: mini-vllm (inference engine), PaperLab (RAG/retrieval).
 - If I ask "why" about a design choice, give the real tradeoff, not just
   a justification for what you already built.
 - After implementing each increment, update the docs described below
-  (build-log.md, decisions.md, concepts/ if a new theory topic came up,
-  architecture.md) without being asked or reminded — this is part of
-  finishing the increment, not a separate step.
+  (build-log.md, decisions.md, architecture.md) without being asked or
+  reminded — this is part of finishing the increment, not a separate step.
 
 ## Build plan
 
@@ -69,7 +68,6 @@ that directory is the reasoning, this list is the sequence.
 ## Docs
 
 - docs/build-log.md — dated entry after each increment: what, why, what I learned
-- docs/concepts/ — one file per new theory topic (cosine similarity, LRU, etc.)
 - docs/decisions.md — design tradeoffs as they're made, one paragraph each
 - docs/architecture.md — living reference of every Python file in the
   project: path + one-line purpose, key classes/functions explained in

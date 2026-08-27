@@ -131,7 +131,7 @@ attached rather than a plausible-sounding rationale. The combined average across
 both is 15.6 ms, and that number is actively misleading: no lookup takes 15.6
 ms, and it would drop if traffic shifted toward repeated prompts *without the
 cache getting any faster*. Averaging across a bimodal distribution describes
-neither mode. Wrote that up properly in `concepts/latency-measurement.md`.
+neither mode.
 
 The other thing the measurement showed: at v1 scale the embedding call is ~99%
 of a semantic lookup, and the brute-force cosine scan is nearly free. I had
@@ -174,8 +174,8 @@ but makes the file unreadable, and readability is worth more than 6 MB here.
 **Why counters aren't persisted:** restoring `hits`/`misses`/`latency` would
 blend measurements across process boundaries and, worse, across code versions —
 an increment-4 latency mean averaged with an increment-6 one describes neither.
-That's the same failure I wrote up in `concepts/latency-measurement.md`, so it
-would have been odd to build it in deliberately. After a reload,
+That's the same failure the increment 4 entry describes, so it would have been
+odd to build it in deliberately. After a reload,
 `size: 1000, hits: 0` is an honest state.
 
 **What I learned:**
@@ -375,3 +375,51 @@ generation it's still noise.
 Also: em-dashes in the demo's printed output got mangled when piped through
 tools in a Windows shell. Swapped for ASCII. A demo is the one place where
 "renders correctly everywhere" beats typography.
+
+## 2026-08-27 — Increment 8: README + docs polish
+
+**What:** Created `README.md` (there wasn't one). Fixed two structural problems
+in `docs/architecture.md`: the `app/llm.py` section had been appended after the
+`benchmarks/` entries instead of sitting with the other `app/` files, and all
+four test modules were undocumented despite the rule in `CLAUDE.md` saying the
+file covers *every* Python file in the project. Verified every relative link
+across the docs resolves.
+
+**Why the README leads with numbers rather than a description:** every cache
+project claims a speedup. This one can show 326x and 1021x from a script anyone
+can run, an 83.2% hit rate from a benchmark in the repo, and a 0.003 ms vs
+18.7 ms path split. Those are the differentiator, so they go above the fold and
+the prose comes after. Every figure in the README is one this repository
+actually measured, quoted with its caveat.
+
+**Why there's a "What this is not" section:** listing the limitations on the
+front page of a portfolio piece feels counterintuitive, but a semantic cache
+that doesn't state its false-positive rate is hiding the one thing that
+distinguishes it from an exact-match cache. The section covers single-process
+scope, the O(n) scan, the untuned threshold, snapshot-only durability, no auth,
+and the self-perpetuating false-positive problem — each pointing at
+`future-work/` for what fixing it would involve. Knowing where the edges are is
+a stronger signal than pretending there aren't any.
+
+**What I learned:** the link check found nothing broken across 141 links, which
+was the least useful part of the exercise. The real finds came from mechanically
+listing every Python file and diffing that against `architecture.md`'s
+headings — which immediately surfaced four undocumented test modules and one
+section filed in the wrong place. The docs had stayed *accurate* increment by
+increment while quietly drifting *structurally*, because appending is the path
+of least resistance and nothing ever re-reads the whole file. Worth repeating
+that diff at the end of any future phase rather than trusting that per-increment
+updates add up to a coherent document.
+
+Also worth recording: writing the "What this is not" section was the first time
+all the caveats scattered across five increments of `decisions.md` sat in one
+place, and several of them turn out to be the same limitation viewed from
+different angles — the untuned threshold, the self-authored benchmark corpus,
+and the false-positive rate are one story about not having real traffic yet.
+
+**Dropped, per instruction:** the `docs/concepts/` theory write-ups. The
+directory was untracked from git (files kept on disk) and the requirement
+removed from `CLAUDE.md`, so `build-log.md`, `decisions.md` and
+`architecture.md` are now the whole documentation set. The handful of
+references pointing into `concepts/` were rewritten to carry the explanation
+inline rather than link to a file that is no longer in the repository.
