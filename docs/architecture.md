@@ -4,6 +4,12 @@ Living reference of every Python file in the project. Updated whenever a
 file is added, removed, or meaningfully changed — see the rule in
 `CLAUDE.md`.
 
+This file describes what exists. For what a production-grade version of these
+same components would look like — pluggable storage, real vector indexes,
+distribution, auth, deployment — see `future-work/README.md`. Nothing there is
+implemented, and it is deliberately kept out of this file so that "what the code
+does" and "what the code could become" never get confused.
+
 ## `app/__init__.py`
 
 Empty. Its only job is to make `app/` an importable package, so `app.cache`
@@ -18,13 +24,17 @@ cache's matching *logic* (exact-then-semantic, threshold, bookkeeping)
 doesn't depend on which embedding model produced the vectors.
 
 - **`Embedder`** (a `typing.Protocol`) — the contract `Cache` actually
-  depends on: anything with an `embed(text) -> np.ndarray` method. Using
-  a `Protocol` instead of an abstract base class means a new embedder
-  doesn't need to inherit from anything, just match the method
-  signature — structural typing, not nominal.
+  depends on: anything with an `embed(text) -> np.ndarray` method and a
+  `name` attribute. Using a `Protocol` instead of an abstract base class
+  means a new embedder doesn't need to inherit from anything, just match
+  the shape — structural typing, not nominal. `name` was added in
+  increment 5 for persistence: a snapshot records which model produced its
+  vectors so `Cache.load_snapshot` can refuse a file written by a different
+  one. It isn't used for matching, only for identity.
 - **`class SentenceTransformerEmbedder`** — the only implementation so
   far. Wraps a `sentence_transformers.SentenceTransformer` (model:
-  `all-MiniLM-L6-v2`) and exposes it through `embed()`. The model is
+  `all-MiniLM-L6-v2`) and exposes it through `embed()`, setting `name` to
+  the model name it was constructed with. The model is
   loaded once in `__init__`, not per call — model loading (reading
   weights off disk) is comparatively slow, but a single loaded model can
   `encode()` many texts cheaply.
@@ -164,6 +174,29 @@ list.
   useful of the four figures: it averages across paths that differ by ~1,500x,
   so it describes no real code path. See `docs/decisions.md`.
 
+- **`save_snapshot(path)`** / **`load_snapshot(path)`** (increment 5) — JSON
+  persistence, defaulting to `DEFAULT_SNAPSHOT_PATH` (`cache_snapshot.json`,
+  gitignored). Both return an entry count.
+  - The file is `{version, embedding_model, embedding_dim, entries}`, where
+    `entries` is a **list** in LRU order, oldest first — not an object keyed by
+    prompt. Recency is the store's ordering, so it has to survive the round
+    trip, and a list guarantees that rather than relying on CPython dicts
+    happening to preserve insertion order (JSON object keys are unordered by
+    spec). Embeddings are written as float lists via `.tolist()`.
+  - `save_snapshot` writes to a `.tmp` sibling and then `os.replace()`s it into
+    position — atomic on Windows and POSIX — so a process killed partway
+    through leaves the previous snapshot intact instead of a truncated file
+    that never parses again.
+  - `load_snapshot` rejects a file that's missing, unparseable, a different
+    `version`, or written by a different `embedding_model`, logging a warning
+    and returning 0 in each case rather than raising. It builds the new store
+    completely before assigning it, so a failure partway leaves existing
+    entries untouched. Restored vectors are pinned to `dtype=np.float32`, and
+    the store is trimmed to `max_size` if the snapshot was written under a
+    larger capacity.
+  - Counters (`hits`/`misses`/`evictions`/`latency`) are deliberately not
+    persisted. See `docs/decisions.md` for all of the above.
+
 **Non-obvious bits:**
 - Latency is bucketed by *outcome* because the exact and semantic paths do
   genuinely different amounts of work — an exact hit never calls the embedder.
@@ -181,6 +214,13 @@ list.
 - Eviction is entry-count-based, not memory-based — `max_size` limits
   how many prompt→response pairs are stored, not how many bytes they
   take up. See `docs/decisions.md`.
+- The `max_size` trim in `load_snapshot` deliberately does *not* increment
+  `evictions`. That counter measures eviction caused by live traffic; folding
+  a load-time adjustment into it would make one number mean two things.
+- Storing embeddings rather than recomputing them makes the snapshot large —
+  a 384-dim vector as JSON floats is ~8.5 KB against 1.5 KB raw, so a full
+  1000-entry cache is roughly 8.6 MB. That's the deliberate cost of not
+  spending ~23 seconds re-embedding on every start.
 
 **Connections:** imports `Embedder`, `cosine_similarity`, and
 `get_default_embedder` from `app/embeddings.py`, and `OrderedDict` from
@@ -192,11 +232,23 @@ import Cache`) and directly by `tests/test_cache.py`.
 **Purpose:** the FastAPI app — turns HTTP requests into calls on a single
 shared `Cache` instance.
 
-- **`app = FastAPI()`** and **`cache = Cache()`** are both module-level
-  globals. There's exactly one cache for the whole process (no per-request
-  or per-user instance) — appropriate for v1 since there's no persistence
-  or multi-tenancy yet (those are later increments). This also means the
-  cache's state resets whenever the process restarts.
+- **`app = FastAPI(lifespan=lifespan)`** and **`cache = Cache()`** are both
+  module-level globals. There's exactly one cache for the whole process (no
+  per-request or per-user instance) — appropriate for v1 since there's no
+  multi-tenancy yet. `cache` is now defined *above* `app` because the lifespan
+  handler closes over it.
+- **`lifespan`** (increment 5) — an `@asynccontextmanager` passed to
+  `FastAPI(...)`: everything before `yield` runs at startup
+  (`cache.load_snapshot`), everything after at shutdown
+  (`cache.save_snapshot`). This is the current FastAPI API;
+  `@app.on_event("startup")` does the same job but is deprecated.
+  **`SNAPSHOT_PATH`** is a module-level global rather than being passed
+  inline, so tests can `monkeypatch.setattr(main, "SNAPSHOT_PATH", ...)`
+  to redirect it at a `tmp_path`.
+  - The limitation worth knowing: the shutdown half only runs on a *graceful*
+    stop. A `SIGKILL`, an OOM kill, or a hard crash loses everything written
+    since the process started. Closing that gap means a write-ahead log —
+    see `future-work/storage.md`.
 - **Pydantic models** (`StoreRequest`, `LookupRequest`, `LookupResponse`,
   `StatsResponse`, and increment 4's `LatencyStatsResponse` /
   `LatencyBreakdown`) define the exact shape of request/response JSON.
@@ -245,7 +297,15 @@ latter only as a type annotation for the `_latency()` helper). Imported by
 reaches into the same module-level `cache` object to reset it between
 tests, since otherwise state would leak across test functions.
 
-**Non-obvious bit:** because `cache` is a module-level singleton, tests
+**Non-obvious bits:** `TestClient` only runs lifespan handlers when it's used
+as a context manager (`with TestClient(app) as c:`). `tests/test_api.py` builds
+a module-level `client = TestClient(app)` instead, so the other tests never
+trigger startup or shutdown — which is what stops every test run from loading
+and writing snapshot files as a side effect. The one test that does exercise
+lifespan opts in with the `with` form and redirects `SNAPSHOT_PATH` to a
+`tmp_path` first.
+
+Because `cache` is a module-level singleton, tests
 that hit the API (`tests/test_api.py`) must reset it themselves between
 tests (see that file's `reset_cache` fixture) — there's no per-request
 isolation built into the app itself. That fixture has to grow every time

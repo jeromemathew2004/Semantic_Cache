@@ -1,6 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
+from app import main
 from app.main import app, cache
 
 CAPITAL_PROMPT = "What is the capital of France?"
@@ -95,3 +96,21 @@ def test_stats_report_null_mean_for_an_unused_latency_bucket():
     latency = client.get("/stats").json()["latency"]
     assert latency["exact"]["count"] == 0
     assert latency["exact"]["mean_ms"] is None
+
+
+def test_lifespan_saves_on_shutdown_and_reloads_on_startup(tmp_path, monkeypatch):
+    # The module-level `client` above is never used as a context manager, so
+    # lifespan doesn't run for the other tests — no stray snapshot files. This
+    # test opts in explicitly, pointed at tmp_path.
+    monkeypatch.setattr(main, "SNAPSHOT_PATH", tmp_path / "snap.json")
+
+    with TestClient(app) as started:
+        started.put("/cache", json={"prompt": "persisted", "response": "yes"})
+    assert (tmp_path / "snap.json").exists()
+
+    cache._store.clear()  # simulate the process going away
+
+    with TestClient(app) as restarted:
+        body = restarted.post("/cache/lookup", json={"prompt": "persisted"}).json()
+    assert body["hit"] is True
+    assert body["response"] == "yes"

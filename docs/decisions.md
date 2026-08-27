@@ -1,5 +1,11 @@
 # Decisions
 
+Design tradeoffs as they were made, one paragraph each. Several entries below
+defer a choice to "when there's real data" or "increment 6" — where that
+deferral has a fleshed-out production answer, it's written up in
+`future-work/README.md` rather than here, since this file records decisions
+actually taken and that directory records ones deliberately not taken yet.
+
 ## Exact-match key comparison, no normalization (2026-08-24)
 
 Increment 1's cache keys are compared byte-for-byte — no whitespace
@@ -163,3 +169,84 @@ Reporting the two together lets a reader judge whether the cache is
 appropriately sized without a second source of truth. Minor precedent: `/stats`
 is now a mix of measured state and configuration, which is a small departure
 from it being purely a counter snapshot.
+
+## Snapshot entries as an ordered list, not an object keyed by prompt (2026-08-27)
+
+The JSON snapshot stores `entries` as a list of `{prompt, response, embedding}`
+objects in LRU order, oldest first, rather than a single object mapping prompt
+to entry. The object form is the more natural JSON shape and mirrors the
+in-memory `OrderedDict` more directly, but LRU recency *is* the store's
+ordering — losing it would silently change which entry gets evicted after a
+reload. CPython dicts preserve insertion order and `json.load` reproduces it in
+practice, so the object form would work today; it just makes correctness depend
+on a CPython implementation detail rather than on anything the JSON spec
+guarantees (object keys are explicitly unordered there). A list costs a slightly
+more verbose file and makes the ordering a property of the format instead of a
+lucky accident.
+
+## Embeddings persisted, not recomputed on load (2026-08-27)
+
+The snapshot stores each entry's vector rather than re-embedding prompts at
+startup. Re-embedding would produce a much smaller, more readable file and
+guarantee the vectors always match the current model — but it costs one
+`encode()` call per entry, measured at ~23 ms in increment 4, so a full
+1000-entry cache would need ~23 seconds of startup before serving anything.
+That's slower than simply starting cold, which defeats the point of persisting
+at all. Storing vectors makes startup a JSON parse instead. The price is file
+size: as JSON float lists a 384-dim vector is ~8.5 KB versus 1.5 KB raw, putting
+a full cache around 8.6 MB. Base64-encoding the raw bytes would cut that roughly
+4x and was rejected because an unreadable snapshot is a bad trade for a project
+whose goal is understanding what's happening; revisit if the file size starts
+to matter.
+
+## Counters reset on load, not persisted (2026-08-27)
+
+`hits`, `misses`, `evictions`, and the latency buckets are not written to the
+snapshot, so a reloaded cache reports its restored `size` alongside zeroed
+traffic stats. Persisting them would give continuity across restarts, which
+sounds useful until you consider what the numbers would then mean: a latency
+mean spanning several process lifetimes — quite possibly several *code*
+versions — summarizes a population that no longer exists. That's precisely the
+"a statistic that responds to the workload instead of the software" problem
+recorded in the increment 4 decisions and `concepts/latency-measurement.md`, so
+building it in deliberately would be inconsistent. `size: 1000, hits: 0` is an
+honest description of a freshly reloaded process.
+
+## Snapshots carry embedding-model identity and are refused on mismatch (2026-08-27)
+
+The snapshot header records `embedding_model` and `embedding_dim`, and
+`load_snapshot` refuses a file whose model doesn't match the current embedder's
+`name` — which is why `Embedder` gained a `name` attribute this increment.
+Strictly this is guarding a bug nobody has hit, which normally argues for
+leaving it out. The reason it earns its place anyway is the failure mode: cosine
+similarity between vectors from two different models returns a perfectly
+plausible number in `[-1, 1]` that encodes nothing. Nothing raises, no dimension
+check fires (MiniLM and bge-small are both 384-dimensional), and no test fails —
+the cache just starts returning confidently-scored wrong answers. A silent
+correctness failure is worth five lines of insurance in a way that a loud one
+isn't.
+
+## A bad snapshot degrades to an empty cache instead of failing startup (2026-08-27)
+
+Missing, unparseable, version-mismatched, and model-mismatched snapshots all log
+a warning, leave the store untouched, and return 0 rather than raising. The
+alternative — refuse to start on a corrupt snapshot — is the right call for a
+database, where the file is the only copy of the data. It's the wrong call here
+because cache contents are regenerable by definition: the worst case of starting
+cold is some extra LLM calls, while the worst case of refusing to boot is an
+outage. The load also builds the new store completely before assigning it, so a
+failure partway through leaves whatever was already cached intact rather than
+half-replaced. What is *not* acceptable is doing any of this quietly, hence the
+log line on every rejection path.
+
+## Snapshot trimmed to `max_size` on load (2026-08-27)
+
+Loading a snapshot written under a larger capacity drops the oldest entries
+until the store fits the current `max_size`. Skipping this would leave the cache
+persistently over its own stated limit, and it wouldn't self-correct in any
+reasonable time: `put()` evicts at most one entry per new key, so a 2000-entry
+snapshot loaded into a 1000-entry cache would need a thousand writes to come
+back into range. Treated as an invariant to maintain rather than a feature to
+add. The trim deliberately does *not* increment `evictions`, which counts
+eviction caused by live traffic — a load-time adjustment isn't that, and folding
+it in would make the counter mean two different things.

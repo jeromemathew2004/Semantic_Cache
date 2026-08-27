@@ -5,7 +5,12 @@ from sentence_transformers import SentenceTransformer
 
 
 class Embedder(Protocol):
-    """Anything that turns text into a vector can be swapped in here."""
+    """Anything that turns text into a vector can be swapped in here. ``name``
+    identifies which model produced a vector, so a persisted embedding can be
+    checked against the embedder that's about to compare it — vectors from two
+    different models aren't comparable, and mixing them fails silently."""
+
+    name: str
 
     def embed(self, text: str) -> np.ndarray: ...
 
@@ -13,6 +18,7 @@ class Embedder(Protocol):
 class SentenceTransformerEmbedder:
     def __init__(self, model_name: str = "all-MiniLM-L6-v2") -> None:
         self._model = SentenceTransformer(model_name)
+        self.name = model_name
 
     def embed(self, text: str) -> np.ndarray:
         return self._model.encode(text)

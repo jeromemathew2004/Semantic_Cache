@@ -145,3 +145,73 @@ so it became field-by-field assertions. The latency tests deliberately assert on
 counts and bucket routing only, never on elapsed-time thresholds — a test
 asserting "an exact hit takes under 1 ms" would pass locally and fail on a
 loaded machine for reasons having nothing to do with the code.
+
+## 2026-08-27 — Increment 5: persistence (JSON snapshot on shutdown/reload)
+
+**What:** `Cache.save_snapshot(path)` and `Cache.load_snapshot(path)` write and
+read the store as JSON, wired into FastAPI's `lifespan` in `app/main.py` — load
+on startup, save on shutdown. `Embedder` gained a `name` attribute so a snapshot
+can record which model produced its vectors. New `tests/test_persistence.py`
+(15 tests) covering the round trip and every rejection path.
+
+**Why entries are a list, not an object keyed by prompt:** LRU recency *is* the
+store's ordering, so it has to survive the round trip or reloading silently
+scrambles which entry gets evicted next. CPython dicts preserve insertion order
+and `json` round-trips that in practice — but the JSON spec says object keys are
+unordered, so relying on it would make correctness depend on an implementation
+detail of the interpreter. A list of entries, oldest first, makes the guarantee
+explicit. There's a test that reloads and then puts past capacity, asserting the
+pre-snapshot oldest entry is the one evicted.
+
+**Why embeddings are stored rather than recomputed on load:** recomputing means
+one `encode()` call per entry, and increment 4 measured that at ~23 ms — a full
+1000-entry cache would take ~23 seconds to start, which is worse than just
+starting cold. Storing them turns startup into a JSON parse. The cost is file
+size: a 384-dim vector as JSON floats is ~8.5 KB against 1.5 KB raw, so a full
+cache is about **8.6 MB** (measured, not estimated). Base64 would cut that ~4x
+but makes the file unreadable, and readability is worth more than 6 MB here.
+
+**Why counters aren't persisted:** restoring `hits`/`misses`/`latency` would
+blend measurements across process boundaries and, worse, across code versions —
+an increment-4 latency mean averaged with an increment-6 one describes neither.
+That's the same failure I wrote up in `concepts/latency-measurement.md`, so it
+would have been odd to build it in deliberately. After a reload,
+`size: 1000, hits: 0` is an honest state.
+
+**What I learned:**
+
+*The dtype trap.* `np.ndarray.tolist()` on a float32 array produces Python
+floats, which are float64. Load it back with a plain `np.array(...)` and you get
+float64 vectors — so the cache would silently end up holding float32 vectors for
+anything embedded this run and float64 for anything restored, at double the
+memory, with similarity scores differing in the last decimals depending on which
+side of a restart an entry came from. Nothing errors. Pinning
+`dtype=np.float32` on load fixes it, and there's a test asserting the dtype
+specifically, because this is exactly the kind of thing that silently regresses.
+
+*Verifying the round trip properly.* Asserting the restored bytes match is
+necessary but not sufficient — what actually matters is whether a restored
+vector still *behaves* like an embedding. Reloading and then looking up a
+paraphrase gives a 0.9567 semantic hit, which is the real proof.
+
+*`TestClient` and lifespan.* Lifespan handlers only run when `TestClient` is
+used as a context manager (`with TestClient(app) as c:`). The existing tests use
+a module-level `client = TestClient(app)`, so they never trigger it — which is
+lucky, because otherwise every test run would have been loading and writing
+snapshot files into the repo as a side effect. The one test that does exercise
+lifespan opts in explicitly and monkeypatches the path to `tmp_path`.
+
+*Atomicity is two lines.* Writing to `path.tmp` and calling `os.replace()`
+(atomic on Windows and POSIX both) means a process killed mid-write leaves the
+previous snapshot intact instead of a truncated file that fails to parse
+forever after. Worth noting the limitation this doesn't solve: the shutdown hook
+only runs on a *graceful* stop, so a SIGKILL still loses everything since
+startup. That gap is what write-ahead logging exists for —
+`future-work/storage.md` covers it.
+
+**One thing I added beyond the agreed plan:** `load_snapshot` trims to
+`max_size`. Without it, loading a snapshot written under a larger capacity
+leaves the cache permanently over its own limit — `put()` evicts only one entry
+per new key, so a 2000-entry snapshot in a 1000-entry cache would take 1000
+writes to come back into range. That's an invariant violation rather than a
+feature, which is why I didn't leave it for later.

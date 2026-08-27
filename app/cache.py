@@ -1,15 +1,23 @@
+import json
+import logging
+import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
 
 from app.embeddings import Embedder, cosine_similarity, get_default_embedder
 
+logger = logging.getLogger(__name__)
+
 SIMILARITY_THRESHOLD = 0.8
 DEFAULT_MAX_SIZE = 1000
 LATENCY_BUCKETS = ("exact", "semantic", "miss")
+SNAPSHOT_VERSION = 1
+DEFAULT_SNAPSHOT_PATH = Path("cache_snapshot.json")
 
 
 @dataclass
@@ -145,3 +153,111 @@ class Cache:
             count=sum(stats.count for stats in self.latency.values()),
             total_ms=sum(stats.total_ms for stats in self.latency.values()),
         )
+
+    def save_snapshot(self, path: Path = DEFAULT_SNAPSHOT_PATH) -> int:
+        """Write the store to ``path`` as JSON and return the entry count.
+
+        Entries are written oldest-first as a *list*, not an object keyed by
+        prompt: LRU recency is the store's ordering, so it has to survive the
+        round trip. CPython dicts happen to preserve insertion order, but the
+        JSON spec says object keys are unordered — a list makes the guarantee
+        explicit instead of leaning on an implementation detail.
+
+        Counters aren't written. They describe one process's traffic, and
+        blending them across restarts (or across code versions) would produce
+        exactly the kind of number that measures the workload rather than the
+        cache.
+        """
+        path = Path(path)
+        entries = [
+            {
+                "prompt": prompt,
+                "response": entry.response,
+                "embedding": entry.embedding.tolist(),
+            }
+            for prompt, entry in self._store.items()
+        ]
+        snapshot = {
+            "version": SNAPSHOT_VERSION,
+            "embedding_model": self._embedder.name,
+            "embedding_dim": len(entries[0]["embedding"]) if entries else None,
+            "entries": entries,
+        }
+
+        # Write beside the target and swap it in, so a process killed partway
+        # through leaves the previous snapshot intact rather than a truncated
+        # file that won't parse on the next start. os.replace is atomic on
+        # both Windows and POSIX.
+        temp = path.with_suffix(path.suffix + ".tmp")
+        temp.write_text(json.dumps(snapshot), encoding="utf-8")
+        os.replace(temp, path)
+        logger.info("Wrote %d cache entries to %s", len(entries), path)
+        return len(entries)
+
+    def load_snapshot(self, path: Path = DEFAULT_SNAPSHOT_PATH) -> int:
+        """Restore entries from ``path``, returning how many were loaded.
+
+        Anything wrong with the file — absent, unparseable, or written by a
+        different embedding model — leaves the cache as it was and returns 0
+        rather than raising. Cache contents are regenerable, so refusing to
+        start would be a worse failure than starting cold. What would *not* be
+        acceptable is loading a bad snapshot quietly, which is why the model
+        check exists: vectors from two different models still produce
+        plausible-looking similarity scores, so nothing would crash and no test
+        would fail.
+        """
+        path = Path(path)
+        if not path.exists():
+            logger.info("No snapshot at %s; starting with an empty cache", path)
+            return 0
+
+        try:
+            snapshot = json.loads(path.read_text(encoding="utf-8"))
+            if snapshot["version"] != SNAPSHOT_VERSION:
+                raise ValueError(
+                    f"snapshot version {snapshot['version']!r}, "
+                    f"expected {SNAPSHOT_VERSION!r}"
+                )
+            if snapshot["embedding_model"] != self._embedder.name:
+                raise ValueError(
+                    f"written by embedding model {snapshot['embedding_model']!r} "
+                    f"but this cache uses {self._embedder.name!r}; vectors from "
+                    f"different models are not comparable"
+                )
+
+            dim = snapshot["embedding_dim"]
+            restored: OrderedDict[str, CacheEntry] = OrderedDict()
+            for item in snapshot["entries"]:
+                embedding = np.array(item["embedding"], dtype=np.float32)
+                if dim is not None and embedding.size != dim:
+                    raise ValueError(
+                        f"entry {item['prompt']!r} has {embedding.size} dimensions, "
+                        f"expected {dim}"
+                    )
+                restored[item["prompt"]] = CacheEntry(
+                    response=item["response"], embedding=embedding
+                )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Ignoring snapshot at %s: %s", path, exc)
+            return 0
+
+        # A snapshot written under a larger max_size would otherwise leave the
+        # cache over capacity indefinitely — put() only evicts one entry per
+        # new key, so it wouldn't self-correct for a very long time.
+        trimmed = 0
+        while len(restored) > self.max_size:
+            restored.popitem(last=False)
+            trimmed += 1
+        if trimmed:
+            logger.info(
+                "Dropped %d oldest entries from %s to fit max_size=%d",
+                trimmed,
+                path,
+                self.max_size,
+            )
+
+        # Swapped in only once it's fully built, so a partial failure above
+        # leaves whatever was already cached untouched.
+        self._store = restored
+        logger.info("Loaded %d cache entries from %s", len(self._store), path)
+        return len(self._store)
