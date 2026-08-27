@@ -313,3 +313,194 @@ isolation built into the app itself. That fixture has to grow every time
 `LatencyStats` buckets to it. A `Cache.reset_stats()` method would shrink the
 fixture, but it would be production code with only test callers, so the
 fixture reaches into the attributes directly instead.
+
+## `benchmarks/workload.py`
+
+**Purpose:** the data the increment 6 benchmark runs against — a curated corpus
+of prompts plus the logic that turns it into a request trace. Kept separate from
+the runner so the corpus can be extended without touching measurement code.
+
+- **`class Cluster`** (frozen dataclass) — one question asked several ways: an
+  `id`, a `canonical` phrasing, and a tuple of `paraphrases`. Every member of a
+  cluster should legitimately be served the same cached answer, which is what
+  makes the cluster ID usable as ground truth.
+- **`CLUSTERS`** — 25 hand-written clusters across programming, cooking, health,
+  travel, finance, science and history, each with three real rewordings. Written
+  by hand rather than generated; see `docs/decisions.md` for why templates would
+  have produced a meaningless hit rate.
+- **`DISTINCT_PROMPTS`** — 42 one-off prompts belonging to no cluster. The first
+  16 are deliberately **adversarial**: near-identical wording with different
+  correct answers ("center a div horizontally" / "vertically", "what year did
+  WWI begin" / "what year did WWII end"). These are the false-positive
+  generators, and both of those pairs did in fact produce false positives at the
+  0.8 threshold.
+- **`class Request`** (frozen dataclass) — one entry in the trace: the `prompt`,
+  its `cluster_id`, and `kind` — the *intended* outcome (`novel`,
+  `exact_repeat`, or `paraphrase`) given what the trace has already issued. The
+  benchmark compares this label against what actually happened.
+- **`build_trace(n_requests, seed, ...)`** — generates the trace. Cluster
+  popularity is Zipf-weighted (`1/rank**alpha`) rather than uniform, because
+  real cache traffic is skewed and uniform sampling would understate the
+  achievable hit rate. `kind` is assigned during generation by tracking which
+  prompts and which clusters have been seen: the first sighting of anything is
+  `novel` and must miss.
+
+**Non-obvious bit:** a distinct prompt's `cluster_id` is `distinct::<index>`,
+making each one its own singleton cluster. That is what lets a hit between two
+merely-similar one-offs register as a false positive rather than passing
+silently.
+
+**Connections:** imported only by `benchmarks/run_benchmark.py`. Depends on
+nothing in `app/`.
+
+## `benchmarks/run_benchmark.py`
+
+**Purpose:** runs the workload through a real `Cache` and reports hit rate,
+correctness, latency per path, and LLM calls avoided versus a no-cache baseline.
+Run from the repository root: `python benchmarks/run_benchmark.py`. Takes
+`--requests`, `--seed`, `--threshold`, `--max-size`, `--llm-latency-ms` and
+`--no-sweep`. Completes in about seven seconds.
+
+It runs in **two phases**, because they need different things from the embedder:
+
+1. **Headline run** — a real `Cache` with the real embedder at the configured
+   threshold. Every latency figure in the report comes from here.
+2. **Threshold sweep** — the same trace replayed at 13 thresholds with a
+   memoizing embedder, so each unique prompt is embedded once instead of once
+   per replay. Only hit rate and correctness are reported; the report says
+   explicitly that latency there is meaningless.
+
+- **`class MemoizingEmbedder`** — wraps a real `Embedder` and caches vectors by
+  text, exposing the same `embed()` / `name` shape. Nine lines, and the first
+  time the `Embedder` protocol from increment 2 has been used for something
+  other than a test — it is injected via the existing `Cache(embedder=...)`
+  parameter, with no change to `app/`.
+- **`class Outcome`** — what actually happened for one request: the `Request`,
+  the `match_type`, the `similarity`, the `served_cluster`, and elapsed time.
+  `false_positive` is a property: a hit whose served cluster differs from the
+  request's, i.e. the cache confidently returned the wrong answer.
+- **`_answer_for(cluster_id)` / `_cluster_of(response)`** — the stand-in for an
+  LLM call encodes the cluster ID into the stored response (`answer::<id>`), so
+  a later hit reveals *which* entry matched. This is the trick that makes
+  false-positive detection possible without `LookupResult` exposing the matched
+  key, and therefore without changing production code.
+- **`run_trace(trace, threshold, max_size, embedder)`** — replays the trace
+  through a fresh `Cache` using the real wrapper pattern (look up; on a miss,
+  call the "LLM" and `put` the result). Returns the cache, the outcomes, and the
+  total time spent in `put`, which is real overhead paid on every miss.
+- **`report_headline(...)` / `report_sweep(...)`** — the printed report.
+  Per-path latency means come from `cache.latency` (increment 4's buckets);
+  percentiles come from the runner's own samples, since `LatencyStats`
+  deliberately stores only a count and a sum.
+
+**Non-obvious bits:**
+- LLM calls avoided is arithmetically identical to hit rate — every miss is
+  exactly one call. The report says so rather than presenting them as two
+  findings. The wall-clock comparison is the part that carries real
+  information, because it also charges the cache for its overhead on misses.
+- `--llm-latency-ms` (default 800) is the **only assumed number** in the
+  report; everything else is measured. The report labels it as such.
+- The benchmark surfaced that a miss embeds its prompt twice — once in
+  `lookup()`, once again in `put()` — measured at 16.3 ms + 16.4 ms. Left
+  unfixed deliberately: that is a change to `Cache`, not to a benchmark.
+
+**Connections:** imports `Cache`, `SIMILARITY_THRESHOLD` and `DEFAULT_MAX_SIZE`
+from `app.cache`, `Embedder` and `get_default_embedder` from `app.embeddings`,
+and the corpus from `benchmarks/workload.py`. Inserts the repository root on
+`sys.path` so `app` resolves when the file is run directly as a script. Nothing
+imports it.
+
+## `app/llm.py`
+
+**Purpose:** the only place that knows how to call a language model. Shaped
+deliberately like `app/embeddings.py` — a `Protocol` for the contract, one
+concrete implementation — so that the rest of the project depends on "something
+that turns a prompt into text" rather than on Ollama.
+
+- **`LLMProvider`** (a `typing.Protocol`) — `name: str` and
+  `call(prompt) -> str`. Nothing in it is Ollama-specific: no host, no endpoint
+  path, no `stream` flag, no model-pull semantics. That absence is the whole
+  point — an `OpenAIProvider` or `AnthropicProvider` is a new class that sets
+  `name` and implements `call`, with no change to the protocol or its callers.
+  `name` exists so callers can report which model produced an answer (the demo
+  prints it), mirroring `Embedder.name`.
+- **`class LLMError`** — raised for any failure to get a completion.
+  Deliberately *not* named after Ollama: a caller handling "the LLM didn't
+  answer" shouldn't have to catch a provider-specific exception, or change its
+  `except` clause when the provider is swapped.
+- **`class OllamaProvider`** — posts to `{host}/api/generate` with
+  `{"model", "prompt", "stream": False}` and returns the `response` field.
+  Configuration resolves **constructor argument → environment variable
+  (`SEMCACHE_LLM_MODEL`, `SEMCACHE_LLM_HOST`) → module default**, which is what
+  lets the same script run against a different model with no code change.
+  Defaults are `llama3.2:1b` (fast, for iteration) and
+  `http://localhost:11434`; the timeout defaults to 120 s because a 3B model on
+  CPU genuinely takes tens of seconds and a stingy default would look like a
+  bug. Connection, timeout and HTTP-status failures are each translated into an
+  `LLMError` carrying an actionable message — a refused connection says "Is it
+  running?", since that is overwhelmingly the most common failure.
+
+**Non-obvious bits:**
+- `"stream": False` is load-bearing. Ollama streams newline-delimited JSON by
+  default, so without it the response body is fragments rather than one object.
+  There's a test asserting the flag is actually sent.
+- The `client` constructor parameter exists for tests: `tests/test_llm.py`
+  injects an `httpx.MockTransport` so request-building and error translation are
+  exercised on machines with no Ollama running.
+- **There is no `get_default_provider()` singleton**, and that divergence from
+  `app/embeddings.py` is deliberate. That module caches its embedder because
+  loading model weights costs seconds; constructing a provider costs an
+  `httpx.Client`. A cache here would freeze the resolved model name at first
+  construction and silently ignore a later env-var change. See
+  `docs/decisions.md`.
+- `httpx` was already a dependency (FastAPI's `TestClient` uses it), so this
+  increment added none.
+
+**Connections:** imports only `httpx` and `os`. Used by
+`examples/live_demo.py` and `tests/test_llm.py`. Notably **not** imported by
+`app/cache.py` or `app/main.py` — the cache still knows nothing about where
+responses come from, and the service has no generate-on-miss endpoint.
+
+## `examples/live_demo.py`
+
+**Purpose:** demonstrate a cache hit against a real LLM, with measured numbers
+rather than claimed ones. Run from the repository root:
+
+```
+python examples/live_demo.py
+python examples/live_demo.py --model llama3.2:3b
+SEMCACHE_LLM_MODEL=llama3.2:3b python examples/live_demo.py
+```
+
+Sends `PROMPT`, which misses and triggers a real Ollama call, then sends
+`PARAPHRASE`, which is served from cache with no LLM call. Prints a latency
+breakdown for both and the resulting speedup.
+
+- **`PROMPT` / `PARAPHRASE`** — "Why do we dream when we sleep?" and "What is
+  the reason humans dream during sleep?", **measured** at 0.9287 similarity.
+  Chosen from seven candidates, three of which scored below the 0.8 threshold
+  despite reading like obvious paraphrases to a human. The comment above them
+  records this and says to re-measure rather than lower the threshold if the
+  pair is ever swapped — see the increment 7 build-log entry.
+- **`ask(cache, provider, prompt, step, expecting)`** — runs one request through
+  the real wrapper pattern (look up; on a miss call the LLM and `put`), printing
+  the outcome and timing each stage separately. Returns elapsed ms and whether
+  the LLM was actually called, which is what the summary counts.
+- **`_excerpt(text)`** — wraps and truncates an answer so both responses can be
+  eyeballed as identical without flooding the terminal.
+
+**Non-obvious bits:**
+- The miss path prints `cache lookup`, `LLM call` and `cache store` as separate
+  lines rather than one total, so the cache's own overhead on a miss stays
+  visible instead of being quietly netted off — the same honesty the increment 6
+  benchmark applies.
+- Printed output uses ASCII hyphens, not em-dashes: the latter mangle when the
+  output is piped through tools in a Windows shell, and a demo is the one place
+  where rendering everywhere beats typography.
+- Measured results at time of writing: llama3.2:1b, 6,965.7 ms miss vs 21.4 ms
+  hit (326x); llama3.2:3b, 24,860.5 ms vs 24.4 ms (1021x).
+
+**Connections:** imports `Cache` and `SIMILARITY_THRESHOLD` from `app.cache`,
+and `LLMError` / `LLMProvider` / `OllamaProvider` from `app.llm`. Inserts the
+repository root on `sys.path` so `app` resolves when run directly as a script,
+the same as `benchmarks/run_benchmark.py`. Nothing imports it.

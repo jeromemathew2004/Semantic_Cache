@@ -215,3 +215,163 @@ leaves the cache permanently over its own limit — `put()` evicts only one entr
 per new key, so a 2000-entry snapshot in a 1000-entry cache would take 1000
 writes to come back into range. That's an invariant violation rather than a
 feature, which is why I didn't leave it for later.
+
+## 2026-08-27 — Increment 6: real workload benchmark
+
+**What:** `benchmarks/workload.py` (25 hand-written topic clusters, each with a
+canonical prompt plus 3 real rewordings, and 42 one-off prompts) and
+`benchmarks/run_benchmark.py` (runner, measurement, reporting). No new
+dependencies. Runs in ~7 seconds.
+
+**Headline result at the current 0.8 threshold, 500 requests, seed 42:**
+
+```
+exact hit   334  (66.8%)      hit rate      83.2%
+semantic     82  (16.4%)      LLM calls     84 vs 500 baseline
+miss         84  (16.8%)      avoided       416  (83.2% reduction)
+```
+
+**Why the paraphrases are hand-written:** template-generated variants ("What is
+X?" → "What's X?") are trivially easy for the embedder, so measuring against
+them would report on the template rather than the cache. The distinct prompts
+also include deliberately adversarial near-misses — "center a div horizontally"
+vs "vertically", "what year did WWI begin" vs "what year did WWII end" — because
+that's where a semantic cache actually breaks. Both of those pairs duly showed
+up as false positives, so the adversarial set earned its place.
+
+**Six findings, in rough order of how much they surprised me:**
+
+*1. A false positive is self-perpetuating.* This is the one I didn't see
+coming. When "center a div vertically" wrongly matched the horizontal entry, it
+was served the wrong answer — which means it was never stored. So the next time
+that prompt appears, it matches wrongly again. **The wrong answer permanently
+shadows the correct entry**, and the error repeats for as long as the prompt
+keeps being asked. A false positive isn't a one-off mistake, it's a persistent
+one, which makes precision matter considerably more than a per-request error
+rate suggests.
+
+*2. 0.70 strictly dominates 0.80, reproducibly.* The sweep at three seeds:
+
+| seed | 0.70 | 0.80 |
+| --- | --- | --- |
+| 42 | 85.4% hit, 5 FP | 83.2% hit, 5 FP |
+| 7 | 85.4% hit, 7 FP | 82.6% hit, 7 FP |
+| 99 | 84.8% hit, 3 FP | 81.8% hit, 3 FP |
+
+Identical false-positive counts, 2-3 points more hit rate. The cliff is between
+0.65 and 0.70 (false positives roughly double below it). So 0.70 is the knee:
+the lowest threshold that still holds precision. After five increments of
+`decisions.md` describing 0.8 as "a guess," it finally has a measured
+alternative.
+
+*3. Lowering the threshold reduces exact hits.* Counterintuitive and obvious in
+hindsight: at 0.50 the exact-hit count drops from 394 to 264. Aggressive
+semantic matching means fewer entries are ever *stored*, because a prompt that
+gets served from a neighbour never gets a `put()`. So exact-repeat traffic loses
+the fast path it would otherwise have had — and those lookups now cost ~18 ms of
+embedding instead of ~0.003 ms. A loose threshold doesn't just cost accuracy, it
+costs latency.
+
+*4. The exact/semantic gap is enormous.* 0.003 ms vs 18.7 ms — about **6,000x**,
+even wider than increment 4's 1,500x measurement, since the earlier figure came
+from a single-entry cache and included first-call warmup. Two thirds of traffic
+takes the microsecond path.
+
+*5. Every miss embeds the prompt twice.* `lookup()` embeds to search, then
+`put()` embeds the identical string again: 16.3 ms + 16.4 ms per miss, the
+near-identical halves confirming it. Roughly half the miss overhead is
+redundant. Not fixing it here — that's a change to `Cache`, not to a benchmark —
+but it's the most obvious performance win available and worth a note before
+increment 7.
+
+*6. The cache makes misses slower, and the accounting has to admit it.* On a
+miss you pay ~33 ms of cache work *before* the LLM call starts. Against an
+assumed 800 ms call the trade is overwhelmingly worth it (82.2% wall-clock
+saved), but the benchmark reports the overhead line explicitly rather than
+quietly netting it off. The LLM latency is the only assumed number in the whole
+report and is labelled as such.
+
+**What I learned:** the sweep needed the same trace replayed a dozen times, and
+re-embedding every prompt per replay would have dominated the runtime. Wrapping
+the real embedder in a memoizing decorator and injecting it fixed that — which
+was the first time increment 2's `Embedder` protocol actually paid for itself
+outside a test. `decisions.md` justified that injection point on the grounds
+that a swap should be "a new class, not a rewrite"; this was the new class, and
+it took nine lines. Reassuring evidence ahead of the Phase 2 EmbeddingProvider
+refactor.
+
+Also: reporting a hit rate without a false-positive rate next to it is close to
+meaningless, and the sweep table makes it visible in one glance — hit rate rises
+monotonically as the threshold falls, all the way to 89% at 0.50 where precision
+has collapsed to 90.8%. Any single number from that column, quoted alone, is a
+number you can pick to suit the argument.
+
+## 2026-08-27 — Increment 7: live LLM integration (Ollama)
+
+**What:** `app/llm.py` — an `LLMProvider` protocol (`name` + `call(prompt) -> str`)
+and one implementation, `OllamaProvider`, hitting
+`http://localhost:11434/api/generate`. `examples/live_demo.py` sends a prompt,
+takes a real cache miss and a real Ollama call, then sends a paraphrase and
+serves it from cache with no LLM call, printing measured latency for both.
+`tests/test_llm.py` adds 9 tests, none of which touch the network. No new
+dependencies — `httpx` was already there for FastAPI's `TestClient`.
+
+**Measured, both models, same script, no code changed between runs:**
+
+| model | miss (LLM call) | hit (cache) | speedup |
+| --- | --- | --- | --- |
+| llama3.2:1b | 6,965.7 ms | 21.4 ms | **326x** |
+| llama3.2:3b | 24,860.5 ms | 24.4 ms | **1021x** |
+
+The 3b run was `SEMCACHE_LLM_MODEL=llama3.2:3b python examples/live_demo.py`.
+
+**Verifying the prompt pair before choosing it — this was the useful part.**
+The plan said to check the paraphrase actually clears 0.8 rather than assuming
+it. Seven candidate pairs, scored against the real embedder:
+
+```
+0.9567  What is the capital of France? / What's the capital city of France?
+0.9287  Why do we dream when we sleep? / What is the reason humans dream during sleep?
+0.8629  Why is the sky blue? / What makes the sky appear blue during the day?
+0.7749  How do vaccines work? / Can you explain the way vaccines protect the body?
+0.7392  How does photosynthesis work? / Can you explain the process plants use to turn sunlight into energy?
+0.7266  Explain how a refrigerator keeps food cold. / How does a fridge actually cool things down?
+0.6825  How does photosynthesis work? / Explain how plants make food from sunlight.
+```
+
+**Three of seven failed**, including the photosynthesis pair I had listed
+*first* in the plan as the likely pick. To a human those read as obvious
+paraphrases. At 0.739 the cache would have missed, the demo would have made two
+LLM calls, and the whole thing would have quietly demonstrated nothing. Had I
+not measured, the natural next move would have been to blame the threshold and
+lower it — which is exactly the trap the instruction to verify was guarding
+against.
+
+What separates the passes from the failures looks like *lexical* overlap more
+than semantic distance: the winners share their key nouns ("dream"/"dream",
+"sky"/"sky"), while the failures reword the central concept itself
+("photosynthesis" -> "turn sunlight into energy"). That's a real limitation of
+a 384-dimension MiniLM embedding, and a caution about how much genuine
+paraphrase robustness the 0.8 threshold actually buys.
+
+Picked "Why do we dream when we sleep?" at 0.9287 — good margin, and it
+generates ~1,900 characters, which makes the 3b gap visible.
+
+**Why no singleton, unlike `embeddings.py`:** that module caches its embedder
+because loading 90 MB of model weights is expensive and must happen once.
+Constructing an `OllamaProvider` allocates an `httpx.Client` and nothing else,
+so a module-level cache would buy almost nothing while introducing a real
+footgun — the first call would freeze the model name, and a later env-var change
+would be silently ignored. Deliberately diverging from the neighbouring pattern
+where the reason for the pattern doesn't apply.
+
+**What I learned:** the miss path's `cache store` step measured 53 ms here
+against ~16 ms in the benchmark, because `put()` embeds the *response* prompt
+while the response itself is now ~1,900 characters of real LLM output rather
+than a short synthetic string. Increment 6's double-embedding finding therefore
+understates the cost slightly for realistic payloads — though against a 25-second
+generation it's still noise.
+
+Also: em-dashes in the demo's printed output got mangled when piped through
+tools in a Windows shell. Swapped for ASCII. A demo is the one place where
+"renders correctly everywhere" beats typography.

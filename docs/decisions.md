@@ -250,3 +250,138 @@ back into range. Treated as an invariant to maintain rather than a feature to
 add. The trim deliberately does *not* increment `evictions`, which counts
 eviction caused by live traffic — a load-time adjustment isn't that, and folding
 it in would make the counter mean two different things.
+
+## Benchmark workload is hand-curated, not generated (2026-08-27)
+
+The paraphrase clusters in `benchmarks/workload.py` are written by hand rather
+than produced from templates. Generating them ("What is X?" -> "What's X?",
+substituting subjects into a frame) would scale to thousands of prompts for
+almost no effort, and was rejected because mechanical variants are trivially
+easy for an embedding model to match: the resulting hit rate would measure the
+template's regularity, not the cache's behaviour. Hand-writing caps the corpus
+at roughly 100 distinct strings, which is small — but every paraphrase is a real
+rewording with different structure and vocabulary, so a hit against one means
+something. The distinct-prompt pool deliberately includes adversarial
+near-misses (structurally near-identical prompts with different answers, e.g.
+centering a div horizontally versus vertically) because that is where a semantic
+cache actually fails, and a corpus of only obviously-unrelated negatives would
+report a flattering false-positive rate.
+
+## Benchmark trace uses a Zipf-skewed access pattern (2026-08-27)
+
+Requests are sampled with cluster popularity weighted `1/rank`, not uniformly.
+Uniform sampling is simpler and more obviously unbiased, but it does not
+resemble cache traffic: real query distributions are heavily skewed toward a
+small number of hot topics, and a cache's whole value depends on that skew. A
+uniform trace would systematically understate the achievable hit rate. The cost
+is that the headline hit rate is now a function of an assumed `zipf_alpha=1.0`,
+so the absolute number is only as realistic as that assumption — which is why
+the sweep and the relative comparisons matter more than the single figure.
+
+## Hit rate is never reported without precision beside it (2026-08-27)
+
+The benchmark reports false positives alongside every hit-rate figure, and the
+threshold sweep prints the two as adjacent columns. This is a deliberate
+constraint on the report's design rather than an extra feature: hit rate rises
+monotonically as the threshold falls — 89% at 0.50 versus 79% at 0.90 — so a
+hit rate quoted alone can be set to whatever number the author prefers by
+loosening the threshold. Because the workload is curated, ground truth comes
+free (every prompt's cluster is known by construction), so measuring precision
+costs nothing beyond encoding the cluster ID in each stored response. See
+`concepts/precision-and-recall.md`.
+
+## Measured: 0.70 outperforms the 0.80 threshold, not yet adopted (2026-08-27)
+
+The sweep across three seeds shows 0.70 strictly dominating the current
+`SIMILARITY_THRESHOLD = 0.8`: identical false-positive counts at both, with 2-3
+percentage points more hit rate at 0.70. The cliff sits between 0.65 and 0.70,
+where false positives roughly double. That makes 0.70 the knee — the lowest
+threshold still holding precision above ~98%. **The constant has deliberately
+not been changed.** The evidence comes from ~100 hand-written prompts of my own
+authorship, which is a far weaker basis than live traffic, and the earlier
+decision recording 0.8 as "a guess" should be replaced by a measurement I trust
+rather than a better guess. The finding is recorded here so the change is a
+one-line edit whenever there is real traffic to confirm it against.
+
+## Benchmark's threshold sweep injects a memoizing embedder (2026-08-27)
+
+The sweep replays the same trace at 13 thresholds. Re-embedding every prompt on
+each replay would have dominated runtime for no benefit, since the vectors are
+identical every time, so the sweep wraps the real embedder in a small memoizing
+decorator and passes it to `Cache(embedder=...)`. Two alternatives were
+rejected: reimplementing the matching logic inside the benchmark (which would
+measure a copy of the cache rather than the cache), and caching vectors inside
+`Cache` itself (production code changed to serve a benchmark). The headline run
+deliberately uses the *real* embedder, since embedding cost is one of the things
+being measured — memoized latency figures would be meaningless, and the report
+says so where the sweep is printed.
+
+## Benchmark runs against `Cache` directly, not over HTTP (2026-08-27)
+
+`run_benchmark.py` imports and drives `Cache` rather than starting the FastAPI
+app and issuing requests. Going through HTTP would measure something closer to
+what a real client experiences, but it would fold ASGI, pydantic validation and
+JSON serialization into every latency figure — the same reasoning that put
+latency measurement inside `Cache` in increment 4. It also keeps the benchmark a
+single process with no server lifecycle to manage. The tradeoff is that the
+reported latencies are a lower bound on end-to-end client latency, not a
+measure of it.
+
+## Ollama as the LLM provider for this increment (2026-08-27)
+
+Increment 7 integrates a live LLM through a local Ollama server rather than a
+hosted API (OpenAI, Anthropic). The hosted route is more representative of what
+a production cache actually sits in front of, and it is what the cost-savings
+argument for this whole project is built on — but it bills per call, and this
+increment involved running the same demo repeatedly while tuning prompts,
+verifying similarity, checking output formatting, and re-running against two
+models. Every one of those iterations would have been a charge, which creates
+quiet pressure to test less. Ollama removes that pressure: unlimited local
+iteration, no API key in the repo or in environment setup, no network
+dependency, and no prompts leaving the machine. The tradeoff is that local
+model latency is not comparable to a hosted API's (a 25-second llama3.2:3b
+generation is far slower than most cloud endpoints), so the *absolute* numbers
+in the demo overstate what a cloud-backed cache would save. The relative
+mechanism — one call made instead of two — is identical either way.
+
+## Default model llama3.2:1b, with 3b as a config-time override (2026-08-27)
+
+`DEFAULT_MODEL = "llama3.2:1b"` because the default should optimise the
+development loop, which is the thing done hundreds of times: 1b answers in
+around 7 seconds, so running the demo or iterating on output formatting stays
+fast. The 3b model takes about 25 seconds for the same prompt — much too slow to
+sit in a tight edit-run cycle, but far better for demonstrating the point to
+someone else, since it widens the measured gap from 326x to 1021x. Rather than
+choosing between them, model selection resolves constructor argument, then
+`SEMCACHE_LLM_MODEL`, then the module default, so the demo model is a config
+decision at run time (`SEMCACHE_LLM_MODEL=llama3.2:3b python
+examples/live_demo.py`) and not a code edit. Fast by default, dramatic on
+request.
+
+## `LLMProvider` protocol keeps cloud providers a one-class addition (2026-08-27)
+
+`LLMProvider` declares only `name: str` and `call(prompt) -> str`. Nothing in it
+is Ollama-shaped: no host, no `/api/generate` path, no `stream` flag, no
+model-pull semantics — those all live inside `OllamaProvider`, behind the
+interface. Adding `OpenAIProvider` or `AnthropicProvider` later therefore means
+writing one class that sets `name` and implements `call`, with no change to the
+protocol, the demo, or anything else. Because it is a `typing.Protocol` rather
+than an ABC, a new provider does not even need to import from `app.llm` to
+satisfy it — structural typing, the same choice made for `Embedder` in
+increment 2. Only Ollama is implemented; providers nobody has asked for are not
+built speculatively, and the point of the abstraction is that they don't need to
+be. The known limitation: `call()` takes a bare prompt and returns a bare
+string, so temperature, system prompts, token usage and streaming have nowhere
+to go. Adding them later is a genuine breaking change to the signature — an
+acceptable trade for now, and flagged rather than pre-solved.
+
+## No module-level provider singleton, unlike `get_default_embedder()` (2026-08-27)
+
+`app/embeddings.py` caches its embedder in a module global because loading model
+weights costs seconds and must happen once per process. `app/llm.py`
+deliberately does not mirror that: constructing an `OllamaProvider` allocates an
+`httpx.Client` and nothing else, so caching it would save almost nothing while
+introducing a real hazard — the first construction would freeze the resolved
+model name, and a later change to `SEMCACHE_LLM_MODEL` would be silently
+ignored. Consistency with a neighbouring module is worth something, but not when
+the reason behind the pattern doesn't apply.
