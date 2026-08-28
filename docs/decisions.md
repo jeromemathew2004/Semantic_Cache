@@ -484,3 +484,236 @@ storage layer stores rather than something the matching logic owns — and
 importing from `app.cache`, which would invert the dependency. `app/cache.py`
 re-exports it via `__all__` so `from app.cache import CacheEntry` keeps working
 for any caller written against the old location.
+
+## Storage tests are a conformance suite, not implementation tests (2026-08-28)
+
+`tests/test_storage.py` runs every assertion through a `backend` fixture
+parameterised over a `BACKENDS` list, which currently holds only
+`InMemoryBackend`. Parameterising over a one-element list is mild speculation —
+the alternative is straightforward tests naming the class directly, with
+increment 11 generalising them when a second backend actually exists. It was
+taken anyway because the Phase 2 plan calls this the *reference* implementation
+and increment 15 will document it as the pattern a contributor follows: what
+makes that meaningful is a suite that defines the contract rather than one
+implementation's behaviour, and the difference is three lines of fixture. The
+tests use hand-made orthonormal vectors rather than the real embedding model,
+since the contract concerns ordering and retrieval, and orthonormal inputs give
+exact expected similarities instead of approximate ones.
+
+## `cosine_similarity` lives in its own module, not with the embedder (2026-08-28)
+
+The comparison function sits in `app/similarity.py` rather than
+`app/embeddings.py`, where it began. Grouping it with the embedder looked
+natural — both concern vectors — but `app/embeddings.py` imports
+`sentence_transformers` at module level, so any caller wanting only three lines
+of numpy paid an ~11.3 s import for the whole ML stack. That cost was invisible
+until increment 9's storage layer became the first module needing the arithmetic
+without the model: `import app.storage` measured 11.5 s and the storage
+conformance suite took 16 s to test a dictionary. After the split those are
+220 ms and 0.18 s, with `torch` never imported. The alternative of putting the
+function directly in `app/storage.py` was rejected because similarity is not a
+storage concept and a future non-storage caller would then import the storage
+layer to get it. `app/embeddings.py` re-exports the name so existing imports
+keep working — a two-line compatibility shim rather than a breaking change.
+
+## Recency is a Postgres sequence, not a timestamp (2026-08-28)
+
+`PostgresBackend` tracks LRU order with a `recency bigint` column fed by a
+dedicated sequence, assigned via `nextval()` on both insert and `touch`. The
+natural design is `last_used_at timestamptz DEFAULT now()`, and it is subtly
+broken: `now()` returns *transaction* start time, so multiple writes inside one
+transaction receive identical values, and even across transactions the clock
+resolution can produce ties. Ordering is then ambiguous and LRU eviction picks
+arbitrarily among tied rows — which the conformance suite would surface as
+intermittent failures rather than a clean one. `clock_timestamp()` narrows the
+window without closing it. A sequence is strictly monotonic regardless of clock
+or transaction boundaries. `bigserial` was rejected because it advances only on
+insert, and `touch()` must bump an existing row. The cost is one extra database
+object to create and drop alongside the table.
+
+## `search()` orders by distance *then* recency (2026-08-28)
+
+The query is `ORDER BY embedding <=> %s, recency LIMIT 1` rather than ordering by
+distance alone. Increment 10 pinned the contract that ties go to the older
+entry — a rule that fell out of `InMemoryBackend`'s strict `>` comparison over
+oldest-first iteration. SQL makes no such promise: with equal distances the
+planner may return any of the tied rows, and could return a different one
+between runs. Adding `recency` as a secondary sort makes the SQL backend match
+the contract exactly. This is the concrete instance of the risk noted when that
+test was written — that a SQL backend would get tie-breaking wrong for free —
+and it is the clearest argument for having written the conformance suite before
+the second implementation rather than after.
+
+## HNSW rather than IVFFlat (2026-08-28)
+
+The Phase 2 plan names "HNSW/IVFFlat indexing"; only HNSW is implemented.
+IVFFlat partitions the vector space by k-means and must be *trained* on rows
+that already exist, so creating it on an empty cache produces a poor index that
+stays poor until explicitly rebuilt — and a cache starts empty by definition and
+churns constantly through eviction, so there is no stable distribution to train
+against. HNSW requires no training and handles incremental inserts, which is
+what this workload actually does. IVFFlat's advantage is lower memory at very
+large scale, which is not a constraint this project has. The honest cost of
+either choice is that both are *approximate*: at scale `search()` may not return
+the true nearest neighbour, a real behavioural divergence from
+`InMemoryBackend`. Postgres falls back to a sequential scan on small tables, so
+the conformance tests get exact results and cannot detect this — the divergence
+only appears at a scale no test currently reaches.
+
+## `PostgresBackend` lives in its own module (2026-08-28)
+
+`PostgresBackend` is in `app/postgres.py`, not alongside `InMemoryBackend` in
+`app/storage.py`, even though they implement the same protocol and grouping them
+would be the obvious organisation. `app/storage.py` is imported by `app/cache.py`
+on every run, and was just cut to a ~200 ms import by moving `cosine_similarity`
+out of the `sentence_transformers` dependency chain; adding `psycopg` to it would
+undo that for every process that never touches Postgres. This is the same
+principle as the `app/similarity.py` split, applied before it became a problem
+rather than after: module boundaries should follow the dependency graph, not the
+subject matter. Verified rather than assumed — `import app.storage` remains
+182 ms and does not load `psycopg`.
+
+## Postgres tests skip rather than fail without a database (2026-08-28)
+
+The conformance suite reads `SEMCACHE_TEST_POSTGRES_DSN` and calls
+`pytest.skip()` when it is unset, so the full suite passes on a machine with no
+Postgres (79 passed, 25 skipped) and exercises both backends when one is
+configured (104 passed). The alternative — failing when the database is absent —
+would make a clean checkout look broken to anyone reading the project, and would
+break increment 14's CI unless a database service were wired in from the start.
+The risk of skipping is that a silent skip reads like a pass; pytest reports the
+skip count and reason explicitly, which is enough for now, though CI should
+eventually assert that the Postgres tests actually ran rather than trusting the
+total.
+
+## Configuration via pydantic-settings and env vars, not a YAML file (2026-08-28)
+
+The Phase 2 item says "environment variables / a config file". Implemented as
+`SEMCACHE_*` environment variables plus an optional `.env`, read by
+`pydantic-settings`. YAML was considered and rejected: it needs PyYAML plus a
+file-discovery story (where does the file live, what overrides what), and
+increment 13 is docker-compose, where environment variables are the natural
+interface anyway. A `.env` file satisfies "a config file" while costing nothing
+extra, since pydantic-settings reads it natively. `pydantic-settings` over
+hand-rolled `os.environ` parsing because the project already speaks pydantic,
+and type coercion plus validation with clear startup errors is most of the value
+— a bad threshold now fails at boot with a readable message rather than on the
+first request.
+
+## Module constants remain as library defaults (2026-08-28)
+
+`SIMILARITY_THRESHOLD`, `DEFAULT_MAX_SIZE` and friends still exist in their own
+modules after this increment, which a strict reading of "no more hardcoded
+constants" would forbid. They are kept because `Cache()` is constructed directly
+by roughly thirty tests, the benchmark and the demo, and a library class needs a
+sane default when used without a configuration system; requiring every caller to
+build a `Settings` first would be a large, disruptive change for no benefit at
+those call sites. The `Settings` fields default to those same constants by
+importing them, so there is a single source of truth rather than two copies free
+to drift. The distinction being drawn is between a *library* default (what
+`Cache()` does with no arguments) and a *deployment* default (what the service
+runs with), and only the latter needed to become configurable.
+
+## No cached `get_settings()` singleton (2026-08-28)
+
+`Settings` is constructed where it is needed rather than returned from an
+`lru_cache`-decorated accessor, which is the conventional FastAPI pattern. The
+cache would freeze the environment at first call — the same failure mode
+deliberately avoided in `app/llm.py`, where caching a provider would have made a
+later `SEMCACHE_LLM_MODEL` change silently ineffective, breaking the 1b/3b demo
+switch that motivated the configuration in the first place. Construction is
+cheap, so the caching buys almost nothing. The cost is that a module reading
+settings at import time (as `app/main.py` does) still captures them once per
+process, which is correct for a service but means tests that need different
+settings construct their own rather than mutating a global.
+
+## Snapshotting defaults off for the Postgres backend (2026-08-28)
+
+`effective_snapshot_path` returns the default JSON path when the backend is
+in-memory and `None` when it is Postgres, with an explicit
+`SEMCACHE_SNAPSHOT_PATH` overriding either way. Keeping snapshots unconditional
+would be simpler and more predictable, but writing a JSON dump of an
+already-durable database on every shutdown is pure waste, and worse than waste:
+the snapshot silently caps the restorable cache at whatever fits in one file,
+which quietly reintroduces the limit the database was adopted to remove. Making
+the default depend on the backend means the right thing happens without
+configuration, at the cost of one more conditional behaviour to know about.
+
+## Optional dependencies are imported lazily; required ones are not (2026-08-28)
+
+`build_backend` imports `PostgresBackend` inside its `postgres` branch, and
+`app/config.py` mirrors two Postgres constants rather than importing them, so
+that `psycopg` never loads in a process using the default backend. By contrast
+`app/config.py` imports `app/cache.py` (and transitively
+`sentence_transformers`) at module level without concern. The line is whether the
+dependency is *required*: `sentence-transformers` is needed by any working
+deployment, while `psycopg` is needed only by deployments choosing Postgres and
+may not even be installed. The first draft of this module violated its own rule
+with an innocuous `from app.postgres import DEFAULT_TABLE`, which imports
+`psycopg` just as surely as importing the class would — import side effects do
+not care why the module was imported. A test now asserts `psycopg` stays out of
+`sys.modules` when a memory backend is built, which is a more reliable guard
+than remembering the principle.
+
+## CPU-only torch wheels in the image (2026-08-28)
+
+The Dockerfile installs from `--extra-index-url
+https://download.pytorch.org/whl/cpu`. A plain `pip install torch` resolves to
+the CUDA build and pulls roughly 2 GB of `nvidia-*` libraries that a CPU-only
+inference service never loads — measured here as the difference between a 2.34 GB
+image and one nearer 4.5 GB. The cost is that this image cannot use a GPU; a
+GPU deployment would need a separate build, which is the right trade when the
+embedding model is a 22 M parameter MiniLM that runs fine on CPU. Verified rather
+than assumed: `torch.cuda.is_available()` is False and the site-packages
+directory contains zero `nvidia` packages.
+
+## Model weights baked into the image, offline mode set afterwards (2026-08-28)
+
+`SentenceTransformer('all-MiniLM-L6-v2')` runs at build time so the ~88 MB of
+weights ship inside the image, and `HF_HUB_OFFLINE=1` is set at runtime so a
+cache miss on those weights fails loudly instead of silently downloading. The
+alternative — fetching at first use — keeps the image ~90 MB smaller but makes
+every cold start slow, makes startup depend on huggingface.co being reachable,
+and fails outright in an air-gapped network. The ordering matters and is easy to
+get wrong: `HF_HUB_OFFLINE` must be set *after* the download step, because
+`ENV` applies to subsequent build stages too. Declaring it in the opening `ENV`
+block made the first build of this image fail, with the offline guard blocking
+the very download that offline operation depends on.
+
+## The database port is not published in compose (2026-08-28)
+
+`docker-compose.yml` maps only the api's 8000; the `db` service exposes nothing
+to the host. The api reaches it over the compose network as `db:5432`, so the
+mapping would exist purely for human convenience — and on a typical development
+machine the obvious ports are already taken, as they were here with a local
+PostgreSQL on 5432 and the increment 11 test container on 5433. A published port
+that collides makes `docker compose up` fail on someone else's machine for
+reasons having nothing to do with this project. A commented-out `5434:5432`
+mapping documents how to get access when it is wanted.
+
+## `/stats` as the container healthcheck, with no liveness/readiness split (2026-08-28)
+
+The api healthcheck fetches `/stats`, the cheapest endpoint that already exists,
+with a 60-second `start_period` to cover embedding-model load. This deliberately
+conflates liveness and readiness, which `future-work/deployment.md` argues at
+length should be separate: a liveness probe must *not* check dependencies, or a
+database outage turns into a fleet-wide crashloop, while a readiness probe
+should check exactly those dependencies. Implementing that split means adding
+`/health/live` and `/health/ready` endpoints, which is application work beyond
+"bundle a compose stack". Recorded as a known simplification rather than left
+implicit, because the current healthcheck would keep a pod in service that
+cannot reach its database.
+
+## Empty environment variables are treated as unset (2026-08-28)
+
+`Settings` runs a `field_validator` turning empty or whitespace-only strings into
+`None` for `snapshot_path` and `postgres_dsn`. Without it, `SEMCACHE_SNAPSHOT_PATH=`
+parses to `Path("")`, which is `Path(".")` — a valid path pointing at the working
+directory — so the service tries to load a snapshot from a directory and would
+try to write one there on shutdown. This surfaced on the first `docker compose
+up`, from a compose file that set the variable to `""` meaning "disabled".
+Environment variables have no null value, so `VAR=` is the ordinary way to
+express absence and should behave as absence. The alternative, requiring the
+variable to be omitted entirely, is technically defensible and practically
+hostile: compose files, CI systems and Kubernetes manifests all make setting a
+variable to empty far easier than conditionally omitting it.

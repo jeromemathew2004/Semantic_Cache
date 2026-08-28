@@ -1,0 +1,26 @@
+# The virtualenv alone is 1.1 GB while the repo itself is under 1 MB. Without
+# this file every `docker build` uploads that to the daemon before doing
+# anything, which dominates the build.
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+.git/
+.gitignore
+
+# Docs are large and change often; excluding them keeps the layer cache warm.
+docs/
+README.md
+
+# Never bake local state or secrets into an image.
+.env
+cache_snapshot.json
+*.json.tmp
+
+# Not needed at runtime. Tests run against a checkout, not the image.
+tests/
+benchmarks/
+examples/
+.claude/

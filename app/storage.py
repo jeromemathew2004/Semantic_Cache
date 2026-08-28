@@ -21,7 +21,7 @@ from typing import Protocol
 
 import numpy as np
 
-from app.embeddings import cosine_similarity
+from app.similarity import cosine_similarity
 
 
 @dataclass

@@ -3,6 +3,12 @@ from typing import Protocol
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
+# Re-exported: `cosine_similarity` now lives in app/similarity.py so that
+# callers needing only the arithmetic don't pay this module's
+# `sentence_transformers` import. Kept importable from here so
+# `from app.embeddings import cosine_similarity` still works.
+from app.similarity import cosine_similarity  # noqa: F401
+
 
 class EmbeddingProvider(Protocol):
     """Anything that turns text into a vector can be swapped in here. ``name``
@@ -15,8 +21,11 @@ class EmbeddingProvider(Protocol):
     def embed(self, text: str) -> np.ndarray: ...
 
 
+DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+
+
 class SentenceTransformerEmbedder:
-    def __init__(self, model_name: str = "all-MiniLM-L6-v2") -> None:
+    def __init__(self, model_name: str = DEFAULT_EMBEDDING_MODEL) -> None:
         self._model = SentenceTransformer(model_name)
         self.name = model_name
 
@@ -32,7 +41,3 @@ def get_default_embedder() -> EmbeddingProvider:
     if _default_embedder is None:
         _default_embedder = SentenceTransformerEmbedder()
     return _default_embedder
-
-
-def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
-    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))

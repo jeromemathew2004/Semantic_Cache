@@ -11,15 +11,37 @@ make the suite slow without adding signal — and orthonormal vectors give exact
 expected similarities (1.0 and 0.0) instead of approximate ones.
 """
 
+import os
+
 import numpy as np
 import pytest
 
 from app.storage import CacheEntry, InMemoryBackend
 
-BACKENDS = [InMemoryBackend]
+POSTGRES_DSN = os.getenv("SEMCACHE_TEST_POSTGRES_DSN")
 
 
-@pytest.fixture(params=BACKENDS, ids=lambda factory: factory.__name__)
+def _in_memory():
+    return InMemoryBackend()
+
+
+def _postgres():
+    """Skips rather than fails when no database is configured, so the suite
+    stays green on a machine without Postgres — which matters for CI and for
+    anyone running the tests to understand the project."""
+    if not POSTGRES_DSN:
+        pytest.skip("SEMCACHE_TEST_POSTGRES_DSN not set")
+    from app.postgres import PostgresBackend
+
+    backend = PostgresBackend(dsn=POSTGRES_DSN, dimension=3, table="conformance_test")
+    backend.clear()  # each test starts from a known-empty table
+    return backend
+
+
+BACKENDS = [_in_memory, _postgres]
+
+
+@pytest.fixture(params=BACKENDS, ids=lambda factory: factory.__name__.strip("_"))
 def backend(request):
     return request.param()
 

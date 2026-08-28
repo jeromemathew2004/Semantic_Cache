@@ -1,0 +1,66 @@
+# The whole stack: the cache service plus a pgvector-enabled Postgres.
+#
+#   docker compose up --build
+#   curl -X PUT http://localhost:8000/cache \
+#     -H 'content-type: application/json' \
+#     -d '{"prompt":"What is the capital of France?","response":"Paris"}'
+#
+# No code changes are needed to run against Postgres — everything below goes
+# through the SEMCACHE_* variables introduced in increment 12.
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_PASSWORD: semcache
+      POSTGRES_DB: semcache
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Deliberately not published. The api reaches the database over the compose
+    # network as `db:5432`, and on a typical dev machine 5432 and 5433 are
+    # already taken by a local Postgres and other containers. Uncomment to poke
+    # at it with psql from the host.
+    # ports:
+    #   - "5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d semcache"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      SEMCACHE_BACKEND: postgres
+      SEMCACHE_POSTGRES_DSN: postgresql://postgres:semcache@db:5432/semcache
+      # Snapshotting is off automatically for the Postgres backend — the
+      # database is already durable. Setting SEMCACHE_SNAPSHOT_PATH: "" here
+      # would be redundant, and used to be actively wrong: an empty string
+      # parsed as Path("."), so the service tried to load a snapshot from a
+      # directory. Settings now treats an empty value as unset.
+    depends_on:
+      db:
+        # `app/main.py` builds its cache at import time, which for the Postgres
+        # backend means connecting and running CREATE EXTENSION. Waiting for
+        # healthy rather than merely started is what stops the api crash-looping
+        # on a cold `compose up`.
+        condition: service_healthy
+    healthcheck:
+      # /stats is the cheapest existing endpoint. This is a liveness signal
+      # only: the project has no /health split yet, and a proper readiness
+      # probe (model loaded, backend reachable) is separate work — see
+      # docs/future-work/deployment.md.
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/stats')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      # The embedding model loads at startup; without this the container is
+      # marked unhealthy before it has finished booting.
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  pgdata:

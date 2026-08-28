@@ -16,12 +16,36 @@ Empty. Its only job is to make `app/` an importable package, so `app.cache`
 and `app.main` can be imported as `app.cache` / `app.main` (which matters
 for how `tests/` imports them, and how uvicorn is pointed at `app.main:app`).
 
+## `app/similarity.py`
+
+**Purpose:** how two vectors are compared, and nothing else.
+
+- **`cosine_similarity(a, b)`** — the raw formula (`dot(a, b) / (‖a‖ × ‖b‖)`),
+  implemented by hand with `numpy` rather than calling a library's distance
+  function. Cosine rather than Euclidean distance because embedding models
+  constrain vector *direction* but not *magnitude*: a longer sentence can
+  produce a longer vector than a near-synonymous short one, and Euclidean
+  distance would read that length difference as a difference in meaning.
+
+**Why it is its own module.** It used to live in `app/embeddings.py`, which
+imports `sentence_transformers` at module level — measured at ~11.3 s. That made
+`import app.storage` cost 11.5 s, because the storage layer needed these three
+lines of numpy and nothing else, and it made the storage conformance suite take
+16 s to test a dictionary. After the split, `import app.storage` costs 220 ms and
+that suite runs in 0.18 s, with `torch` never imported at all. It also points the
+dependency the right way: storage depends on how similarity is *defined*, not on
+which model produced the vectors.
+
+**Connections:** imports `numpy` only. Imported by `app/storage.py` and
+re-exported by `app/embeddings.py`, so `from app.embeddings import
+cosine_similarity` still resolves.
+
 ## `app/embeddings.py`
 
-**Purpose:** the only place that knows how to turn text into a vector,
-and how to compare two vectors. Kept separate from `app/cache.py` so the
-cache's matching *logic* (exact-then-semantic, threshold, bookkeeping)
-doesn't depend on which embedding model produced the vectors.
+**Purpose:** the only place that knows how to turn text into a vector.
+(Comparing two vectors moved to `app/similarity.py`.) Kept separate from
+`app/cache.py` so the cache's matching *logic* (exact-then-semantic, threshold,
+bookkeeping) doesn't depend on which embedding model produced the vectors.
 
 - **`EmbeddingProvider`** (a `typing.Protocol`) — the contract `Cache` actually
   depends on: anything with an `embed(text) -> np.ndarray` method and a
@@ -44,14 +68,8 @@ doesn't depend on which embedding model produced the vectors.
   that doesn't supply its own `EmbeddingProvider` shares that one loaded model
   instead of each paying the load cost separately (this matters for
   tests, which construct many `Cache()` instances in one process).
-- **`cosine_similarity(a, b)`** — the raw formula (`dot(a, b) /
-  (‖a‖ × ‖b‖)`), implemented by hand with `numpy` rather than calling a
-  library's built-in distance function. Cosine rather than Euclidean
-  distance because embedding models constrain vector *direction* but not
-  *magnitude*: a longer sentence can produce a longer vector than a
-  near-synonymous short one, and Euclidean distance would read that length
-  difference as a difference in meaning. Cosine ignores magnitude entirely
-  and measures only the angle.
+- **`cosine_similarity`** — re-exported from `app/similarity.py`, where it now
+  lives. Kept importable from here so existing callers don't break.
 
 **Non-obvious bit:** `get_default_embedder()` mutates a module-level
 global (`_default_embedder`) the first time it's called. This is the
@@ -60,10 +78,12 @@ standard lazy-singleton pattern, but it does mean the *first* call to
 (visible as the "Loading weights" progress bar), while every call after
 that is fast.
 
-**Connections:** imported by `app/cache.py` (for `EmbeddingProvider` and
-`get_default_embedder`) and `app/storage.py` (for `cosine_similarity`). Nothing
-else in the project touches `sentence_transformers` directly — if the embedding
-source ever changes, this is the one file that needs a new class.
+**Connections:** imports `cosine_similarity` from `app/similarity.py` purely to
+re-export it. Imported by `app/cache.py` (for `EmbeddingProvider` and
+`get_default_embedder`). Nothing else in the project touches
+`sentence_transformers` directly — if the embedding source ever changes, this is
+the one file that needs a new class, and it is the only module whose import
+carries the ~11 s `torch` cost.
 
 ## `app/storage.py`
 
@@ -112,9 +132,74 @@ a pgvector index.
 - **Eviction policy is not here.** The backend offers `evict_oldest()` as a
   mechanism; `Cache` decides when to call it.
 
-**Connections:** imports `cosine_similarity` from `app/embeddings.py`. Imported
+**Connections:** imports `cosine_similarity` from `app/similarity.py`. Imported
 by `app/cache.py`. Deliberately knows nothing about `Cache`, thresholds, or
 statistics — the dependency runs one way.
+
+## `app/postgres.py`
+
+**Purpose:** the production-grade `StorageBackend` — entries in a Postgres table
+with an HNSW index over the vectors. Added in increment 11. Optional: nothing
+imports it unless a Postgres backend is actually constructed.
+
+- **`class PostgresBackend`** — implements the full `StorageBackend` protocol
+  against `psycopg` 3 (synchronous, per the increment 9 decision). Config
+  resolves constructor argument -> `SEMCACHE_POSTGRES_DSN` -> error, matching the
+  `SEMCACHE_LLM_*` precedence pattern. `dimension` (default 384) is a constructor
+  parameter because pgvector fixes vector width in the column type.
+- **`_ensure_schema()`** — idempotent `CREATE EXTENSION / SEQUENCE / TABLE /
+  INDEX IF NOT EXISTS`, run on construction so a fresh database needs no
+  migration step.
+- **`_to_array(value)`** — normalises whatever pgvector returns into a float32
+  ndarray. Current versions hand back a `pgvector.vector.Vector` (which has
+  `.to_numpy()`); older ones returned a numpy array directly, and this handles
+  both rather than pinning a version.
+
+**Schema:**
+
+```sql
+CREATE TABLE cache_entries (
+    key       text        PRIMARY KEY,
+    response  text        NOT NULL,
+    embedding vector(384) NOT NULL,
+    recency   bigint      NOT NULL   -- fed by a dedicated sequence
+);
+CREATE INDEX ON cache_entries USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX ON cache_entries (recency);
+```
+
+**Non-obvious bits — each one a place where SQL would silently diverge from the
+contract:**
+- **Recency is a sequence, not a timestamp.** `now()` returns *transaction*
+  start time, so writes in one transaction tie and LRU ordering becomes
+  ambiguous. `bigserial` is no good either — it only advances on insert, while
+  `touch()` must bump an existing row. See `docs/decisions.md`.
+- **`search()` orders by `embedding <=> %s, recency`.** Distance alone leaves
+  ties to the planner; the contract (pinned in increment 10) says ties go to the
+  older entry.
+- **`touch()` checks `cur.rowcount == 0`** and raises `KeyError`. An `UPDATE`
+  matching no rows is legal SQL and would otherwise silently no-op, where the
+  protocol requires an error.
+- **HNSW is approximate.** At scale `search()` may not return the true nearest
+  neighbour, a genuine behavioural difference from `InMemoryBackend`. Postgres
+  falls back to a sequential scan on small tables — `EXPLAIN` on a three-row
+  table shows `Seq Scan` — so the conformance tests get exact results and cannot
+  detect this. The divergence only appears at a scale no test currently reaches.
+- **It is a separate module from `app/storage.py` on purpose.** Putting
+  `psycopg` in the module `app/cache.py` imports on every run would undo the
+  `app/similarity.py` import-cost work. Verified: `import app.storage` is 182 ms
+  and does not load `psycopg`.
+
+**Verified against** pgvector 0.8.6 on PostgreSQL 16.15 (the
+`pgvector/pgvector:pg16` container on port 5433, since local PostgreSQL 18.4
+holds 5432). End to end through `Cache` with real 384-dimension embeddings, a
+paraphrase scored 0.9567 — identical to `InMemoryBackend` on the same pair, so
+pgvector's `<=>` and the numpy `cosine_similarity` agree exactly.
+
+**Connections:** imports `CacheEntry` and `SearchHit` from `app/storage.py`,
+plus `psycopg` and `pgvector`. Imported by `tests/test_storage.py` only, and
+lazily — inside the fixture, so the import cost is paid only when a DSN is
+configured.
 
 ## `app/cache.py`
 
@@ -347,13 +432,68 @@ that turns a prompt into text" rather than on Ollama.
 `app/cache.py` or `app/main.py` — the cache still knows nothing about where
 responses come from, and the service has no generate-on-miss endpoint.
 
+## `app/config.py`
+
+**Purpose:** deployment configuration, and the factory that assembles a `Cache`
+from it. Added in increment 12. Before this, `app/main.py` called `Cache()` with
+no arguments, so increment 11's Postgres backend was unreachable without editing
+source.
+
+- **`class Settings`** (`pydantic_settings.BaseSettings`) — reads `SEMCACHE_*`
+  environment variables, falling back to a `.env` file, with real environment
+  variables winning. Covers threshold, capacity, embedding model, backend
+  choice, snapshot path, Postgres DSN/table/dimension, and the LLM
+  model/host/timeout. Field constraints (`ge=0.0, le=1.0` on threshold, `ge=1`
+  on capacity) plus a `model_validator` that rejects `backend=postgres` with no
+  DSN mean a bad configuration fails at **boot** with a readable message rather
+  than as a confusing error on the first request.
+- **`effective_snapshot_path`** (property) — the default JSON path for the
+  memory backend, `None` for Postgres, with an explicit `SEMCACHE_SNAPSHOT_PATH`
+  overriding either. Snapshotting a durable database is wasted work, and would
+  silently cap the restorable cache at whatever fits in one file.
+- **`build_backend(settings)`** — returns the configured `StorageBackend`.
+- **`build_cache(settings)`** — the single place that decides which backend,
+  embedder, threshold and capacity a running service uses.
+- **`describe(settings)`** — one-line startup summary, with the DSN password
+  redacted.
+
+**Non-obvious bits:**
+- **The existing env var names still work, by construction.**
+  `SEMCACHE_LLM_MODEL`, `SEMCACHE_LLM_HOST` and `SEMCACHE_POSTGRES_DSN` were
+  already read directly by `OllamaProvider` and `PostgresBackend` in increments
+  7 and 11. The `SEMCACHE_` prefix plus the field names `llm_model` /
+  `llm_host` / `postgres_dsn` reproduces them exactly, so adopting `Settings`
+  required no migration. There is a test asserting this.
+- **There is deliberately no `lru_cache`d `get_settings()`.** That common
+  FastAPI pattern freezes the environment at first call — the same footgun
+  avoided in `app/llm.py`, and the one that would break the `SEMCACHE_LLM_MODEL`
+  switch the demo relies on.
+- **`PostgresBackend` is imported inside the `postgres` branch**, and the two
+  Postgres defaults are *mirrored* here rather than imported, because
+  `from app.postgres import DEFAULT_TABLE` pulls in `psycopg` just as surely as
+  importing the class would. The rule: required dependencies
+  (`sentence_transformers`) are imported eagerly, optional ones (`psycopg`) are
+  not. `tests/test_config.py` asserts `psycopg` stays out of `sys.modules` when
+  a memory backend is built, and that the mirrored constants have not drifted.
+- **`python -m app.config`** prints the resolved configuration, which is the
+  quickest way to see what a given environment actually produces.
+
+**Connections:** imports constants from `app/cache.py`, `app/embeddings.py` and
+`app/llm.py`; imports `app/storage.py` and `app/postgres.py` lazily inside
+`build_backend`. Imported by `app/main.py`. Nothing else depends on it — the
+library classes stay usable without any configuration.
+
 ## `app/main.py`
 
 **Purpose:** the FastAPI app — turns HTTP requests into calls on a single
 shared `Cache` instance.
 
-- **`app = FastAPI(lifespan=lifespan)`** and **`cache = Cache()`** are both
-  module-level globals. There's exactly one cache for the whole process (no
+- **`settings = Settings()`**, **`cache = build_cache(settings)`** and
+  **`app = FastAPI(lifespan=lifespan)`** are module-level
+  globals. As of increment 12 the cache is built from configuration rather than
+  hardcoded, so which backend, threshold and capacity the service runs with is an
+  environment decision — with nothing set, the defaults reproduce the previous
+  `Cache()` behaviour exactly. There's exactly one cache for the whole process (no
   per-request or per-user instance) — appropriate for v1 since there's no
   multi-tenancy yet. `cache` is now defined *above* `app` because the lifespan
   handler closes over it.
@@ -364,7 +504,10 @@ shared `Cache` instance.
   `@app.on_event("startup")` does the same job but is deprecated.
   **`SNAPSHOT_PATH`** is a module-level global rather than being passed
   inline, so tests can `monkeypatch.setattr(main, "SNAPSHOT_PATH", ...)`
-  to redirect it at a `tmp_path`.
+  to redirect it at a `tmp_path`. It comes from
+  `settings.effective_snapshot_path` and is `None` when snapshotting is off —
+  the default for the Postgres backend — in which case both halves of the
+  lifespan skip it.
   - The limitation worth knowing: the shutdown half only runs on a *graceful*
     stop. A `SIGKILL`, an OOM kill, or a hard crash loses everything written
     since the process started. Closing that gap means a write-ahead log —
@@ -574,12 +717,70 @@ and `LLMError` / `LLMProvider` / `OllamaProvider` from `app.llm`. Inserts the
 repository root on `sys.path` so `app` resolves when run directly as a script,
 the same as `benchmarks/run_benchmark.py`. Nothing imports it.
 
+## Deployment files (`Dockerfile`, `docker-compose.yml`, `.dockerignore`)
+
+Not Python, but they are how the project actually runs, so they belong here.
+Added in increment 13.
+
+- **`Dockerfile`** — single-stage on `python:3.13-slim`. Three lines carry
+  almost all the value: installing torch from the **CPU wheel index** (a plain
+  `pip install torch` pulls ~2 GB of unused CUDA libraries), **baking the model
+  weights** at build time so cold starts need no network, and setting
+  `OMP_NUM_THREADS` (torch otherwise spawns a thread per core per worker, and
+  workers then contend). Runs as a non-root user. Measured: **2.34 GB**, 7m15s
+  cold build, of which torch alone is 750 MB.
+  - `HF_HUB_OFFLINE=1` is set **after** the model download, not in the opening
+    `ENV` block. `ENV` applies to later build steps, so declaring it early
+    blocks the download that offline operation depends on — which is exactly how
+    the first build failed.
+- **`.dockerignore`** — excludes `.venv` above all. The virtualenv is 1.1 GB
+  while the repository is under 1 MB, so without this every build uploads the
+  venv to the daemon before doing anything.
+- **`docker-compose.yml`** — `db` (`pgvector/pgvector:pg16`, named volume,
+  `pg_isready` healthcheck) and `api` (built locally, published on 8000).
+  - `depends_on: condition: service_healthy` matters because `app/main.py`
+    builds its cache at *import* time, which for the Postgres backend means
+    connecting and running `CREATE EXTENSION`. Waiting for merely "started"
+    would crash-loop the api on a cold start.
+  - **The db port is deliberately unpublished.** The api reaches it as
+    `db:5432` on the compose network, and publishing would collide with the
+    local Postgres on 5432 and the increment 11 test container on 5433. A
+    commented-out `5434:5432` documents how to get host access.
+  - The api healthcheck hits `/stats` and so conflates liveness with readiness;
+    the proper split is noted in `docs/future-work/deployment.md` and
+    `docs/decisions.md` rather than silently ignored.
+  - Every setting flows through increment 12's `SEMCACHE_*` variables, so no
+    application code exists to support "running in Docker".
+
 ## `tests/`
 
-Four modules, 54 tests, none of which require Ollama, a network connection, or a
+Five modules, 79 tests, none of which require Ollama, a network connection, or a
 running server. They *do* load the real embedding model once per session — that
 is deliberate (see below) and is why the suite takes ~30 s rather than being
 instant.
+
+### `tests/test_storage.py`
+
+Conformance tests for the `StorageBackend` contract (increment 10): get/put
+round trips, recency and eviction ordering, `search` behaviour, `restore`,
+`clear`, and the mapping dunders. As of increment 11 these run against **both**
+`InMemoryBackend` and `PostgresBackend` — 25 tests x 2 backends. The Postgres
+parameter calls `pytest.skip()` unless `SEMCACHE_TEST_POSTGRES_DSN` is set, so a
+checkout with no database still passes (79 passed, 25 skipped) rather than
+looking broken.
+
+**Non-obvious bits:** every assertion runs through a `backend` fixture
+parameterised over a `BACKENDS` list, so a second implementation is added to
+that list rather than by writing new tests — the suite defines the *contract*,
+not one class's behaviour. Vectors are hand-made orthonormal ones rather than
+real embeddings, which makes expected similarities exact (1.0 and 0.0) instead
+of approximate.
+
+Two tests pin behaviour that was previously accidental rather than decided:
+`touch()` on an unknown key raises `KeyError` (rather than silently no-opping),
+and `search()` breaks ties in favour of the *older* entry — a consequence of the
+strict `>` comparison over oldest-first iteration, and precisely the kind of
+thing a SQL backend's `ORDER BY ... LIMIT 1` would get wrong for free.
 
 ### `tests/test_cache.py`
 

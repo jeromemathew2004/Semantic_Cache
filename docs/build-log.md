@@ -506,3 +506,358 @@ the embedder injectable also paid off again — the `EmbeddingProvider` half of
 this increment was essentially a rename, because the interface had existed since
 then. Half of increment 9 was done two months early by a decision made for a
 different reason.
+
+## 2026-08-28 — Increment 10 (Phase 2): InMemoryBackend as reference implementation
+
+**What was already done:** the implementation. `InMemoryBackend` wrapping an
+`OrderedDict` shipped in increment 9, because extracting the interface and
+writing the first implementation of it is the same act. Writing new production
+code to fill this increment would have meant inventing work.
+
+**What was actually missing:** anything testing it. No test file referenced
+`InMemoryBackend`, `StorageBackend` or `SearchHit` at all — the backend was
+exercised only indirectly through `Cache`, and there was nothing stating what a
+`StorageBackend` must *do*. That matters now, because increment 11 adds a second
+implementation and increment 15 documents this one as "the pattern to follow."
+
+**What I built:** `tests/test_storage.py`, 25 conformance tests written against
+the protocol rather than the class. Every test goes through a `backend` fixture
+parameterised over a `BACKENDS` list holding one entry today, so the Postgres
+backend can be added to that list and validated against exactly these
+expectations without the tests changing. Total suite is now 79.
+
+Vectors are hand-made orthonormal ones, not real embeddings: the storage
+contract is about ordering and retrieval, so orthonormal vectors give *exact*
+expected similarities (1.0 and 0.0) rather than approximate ones, and there is
+no reason for these tests to depend on a model.
+
+**Two behaviours pinned down that were previously accidental:**
+
+*`touch()` on an unknown key raises `KeyError`.* `Cache` only ever touches keys
+it has just found, so the case shouldn't arise — but "shouldn't arise" was
+undefined rather than decided. Defining it as an error rather than a silent
+no-op means a caller that loses track of that invariant finds out immediately.
+
+*`search()` breaks ties in favour of the older entry.* The comparison is a
+strict `>` and iteration is oldest-first, so the first candidate encountered
+wins. That was a consequence of how the loop was written, not a stated rule —
+and it is exactly the sort of thing a SQL backend would get wrong for free,
+since `ORDER BY embedding <=> query LIMIT 1` makes no promise about ties. Now
+it's a test.
+
+**All 25 passed first time**, which is the expected outcome given increment 9's
+benchmark came out bit-identical. No bugs found.
+
+**What I learned — a real finding, measured rather than assumed.** I predicted
+this suite would run "in well under a second" since it touches no model. It took
+16. Profiling the import chain explains it:
+
+```
+11497 ms  app.storage
+11278 ms    app.embeddings
+11277 ms      sentence_transformers
+ 7292 ms        sentence_transformers.backend
+```
+
+`app/storage.py` needs exactly one function from `app/embeddings.py` —
+`cosine_similarity`, three lines of pure numpy — and pays an **11.3-second
+`sentence_transformers` import** to get it, because that module imports
+`SentenceTransformer` at module level. The storage layer has no business
+depending on the embedding *implementation*, only on the arithmetic.
+
+Left unfixed: moving `cosine_similarity` is a change to `app/embeddings.py`'s
+public surface, which is beyond "implement InMemoryBackend." Flagged for a
+decision instead. It matters more than it looks, because increment 15 will tell
+contributors to run the conformance suite, and 11 seconds of torch import to
+test a dict is a poor first impression of the extension path.
+
+## 2026-08-28 — Fix: extract `cosine_similarity` into `app/similarity.py`
+
+Not an increment — a scoped fix for the import-cost problem measured at the end
+of increment 10.
+
+**What:** `cosine_similarity` moved from `app/embeddings.py` to a new
+`app/similarity.py`. `app/storage.py` now imports it from there;
+`app/embeddings.py` re-exports it so `from app.embeddings import
+cosine_similarity` keeps resolving.
+
+**Measured before and after:**
+
+| | before | after |
+| --- | --- | --- |
+| `import app.storage` | 11,497 ms | **220 ms** |
+| `tests/test_storage.py` | 16.07 s | **0.18 s** |
+| `torch` imported by `app.storage` | yes | **no** |
+
+A 52x drop in import cost and 89x in suite runtime, for moving three lines of
+numpy into their own file. The cause was that `app/embeddings.py` imports
+`sentence_transformers` at module level (~11.3 s), so anything needing only the
+arithmetic dragged in the entire ML stack. `sentence_transformers` and `torch`
+are now not imported at all when the storage layer is.
+
+79 tests still pass, and the old import path still resolves to the same function
+object.
+
+**What I learned:** the module boundary was drawn around a *topic* — "vectors" —
+rather than around a dependency. `cosine_similarity` and
+`SentenceTransformerEmbedder` are both about vectors, so grouping them looked
+right, and the cost stayed invisible for seven increments because nothing
+imported `app.embeddings` without also wanting the model. Increment 9's storage
+layer was the first caller that needed one without the other, and it paid 11
+seconds for the privilege. Worth remembering: what makes a module boundary good
+isn't only cohesion of subject matter, it's whether importing one part forces you
+to pay for the rest.
+
+## 2026-08-28 — Increment 11 (Phase 2): Postgres + pgvector backend
+
+**What:** `app/postgres.py` with `PostgresBackend`, a second `StorageBackend`
+implementation storing entries in a Postgres table with an HNSW index over the
+vectors. Added to the conformance suite's `BACKENDS` list, so it is validated
+against the *same 25 tests* as `InMemoryBackend`. New dependencies:
+`psycopg[binary]` and `pgvector`.
+
+**Verified against a real database**, not in principle. There was no pgvector
+anywhere — not pulled as an image, and not in the stock `postgres:16` image
+already on the machine (checked
+`/usr/share/postgresql/16/extension/`). Pulled `pgvector/pgvector:pg16` and ran
+it on host port **5433**, since the local PostgreSQL 18.4 already owns 5432.
+pgvector 0.8.6 on PostgreSQL 16.15.
+
+**Results:**
+
+```
+conformance suite   50 passed   (25 tests x 2 backends)
+full suite          104 passed with a DSN configured
+                     79 passed, 25 skipped without one
+```
+
+End-to-end through `Cache` with real 384-dimension embeddings: the paraphrase
+"What's the capital city of France?" scored **0.9567** against the stored "What
+is the capital of France?" — *byte-identical to the in-memory backend's score
+for the same pair*. pgvector's `<=>` cosine distance and the hand-written numpy
+`cosine_similarity` agree exactly. LRU eviction also behaves correctly across a
+real database, including an entry surviving because a semantic hit refreshed it.
+
+**The two divergences I predicted in the plan both turned out to be real, and
+both needed explicit handling:**
+
+*Recency cannot be a timestamp.* The obvious `last_used_at timestamptz DEFAULT
+now()` is wrong, because `now()` returns *transaction* start time — several
+writes in one transaction get identical values, and clock resolution can tie
+even across transactions. Ordering then becomes ambiguous and LRU picks
+arbitrarily among ties. Used a dedicated Postgres **sequence** with `nextval()`
+on both insert and `touch`, which is strictly monotonic regardless of clock or
+transaction boundaries. `bigserial` would not work either: it only advances on
+insert, and `touch()` has to bump an existing row.
+
+*`search()` tie-breaking.* Increment 10 pinned that ties go to the older entry.
+`ORDER BY embedding <=> %s LIMIT 1` promises nothing about ties — exactly the
+case I flagged as one a SQL backend "would get wrong for free." Fixed with
+`ORDER BY embedding <=> %s, recency`. That test was written before the backend
+existed and would have caught the bug if I had not remembered; writing the
+contract first is what made it cheap.
+
+Also: `touch()` on a missing key had to check `cur.rowcount == 0` explicitly,
+because an `UPDATE` matching nothing is perfectly legal SQL and would have
+silently no-opped where the contract requires `KeyError`.
+
+**The one thing that actually broke:** `pgvector` returns its own
+`pgvector.vector.Vector` type from a `SELECT`, not a numpy array, so
+`np.asarray()` raised `TypeError: float() argument must be a string or a real
+number, not 'Vector'` — 13 tests failing identically. Rather than guessing at
+the API I inspected the object, found `.to_numpy()`, and wrote a `_to_array()`
+helper that handles both that and the bare arrays older versions returned. Worth
+noting the failure was loud and uniform, which made it a two-minute fix; a
+subtler adapter bug returning *wrong* numbers instead of the wrong type would
+have been far more expensive.
+
+**Why HNSW and not IVFFlat**, despite the plan item naming both: IVFFlat must be
+trained on rows that already exist, so building it on an empty cache produces a
+poor index that stays poor until rebuilt — a bad fit for a store that starts
+empty and churns constantly. HNSW needs no training and handles incremental
+inserts.
+
+**What I learned.** `EXPLAIN` on the smoke test showed a **Seq Scan**, not an
+index scan, on a three-row table — the planner correctly ignores HNSW until the
+table is big enough to warrant it. That resolves a worry from the plan: HNSW is
+approximate, so in principle it could return a non-nearest neighbour and diverge
+from `InMemoryBackend`; at conformance-test scale Postgres falls back to an
+exact scan, so the tests measure what they intend to. It also means the
+approximation only appears at production scale, where no test currently reaches
+— a real gap, documented rather than pretended away.
+
+The other lesson repeats the `similarity.py` one: `PostgresBackend` lives in its
+own module rather than in `app/storage.py`, because putting `psycopg` there
+would make every process that never touches Postgres pay for the import.
+Verified: `import app.storage` is still 182 ms and does not pull in `psycopg`.
+
+## 2026-08-28 — Increment 12 (Phase 2): configuration
+
+**What:** `app/config.py` with a `Settings` class (pydantic-settings, `SEMCACHE_`
+prefix, `.env` support), a `build_cache()` factory, and a `describe()` helper for
+startup logs. `app/main.py` now assembles its cache from configuration instead of
+calling `Cache()` with no arguments. New `tests/test_config.py` (18 tests),
+`.env.example`, and `pydantic-settings` in requirements.
+
+**The gap this actually closed:** increment 11 built a Postgres backend that was
+unreachable — `app/main.py` hardcoded `Cache()`, which always means
+`InMemoryBackend`, so using Postgres required editing source. Now:
+
+```
+SEMCACHE_BACKEND=postgres SEMCACHE_POSTGRES_DSN=... uvicorn app.main:app
+```
+
+Verified end to end: the FastAPI app came up on `PostgresBackend` with threshold
+0.75 and capacity 25 all from the environment, served a semantic hit at 0.9567,
+and the row was confirmed present in the actual database table. No code edited.
+
+**Results:** 97 passed / 25 skipped without a database, 122 passed with one. All
+pre-existing tests still green — with no environment set, the defaults reproduce
+the old behaviour exactly.
+
+**Four decisions worth recording:**
+
+*The module constants stayed.* A strict reading of "no more hardcoded constants"
+would delete `SIMILARITY_THRESHOLD = 0.8` from `app/cache.py`. Kept, because
+`Cache()` is constructed directly by ~30 tests, the benchmark and the demo, and a
+library class needs a sane default when used without a config system. The
+`Settings` fields *default to those same constants* by importing them, so there
+is one source of truth rather than two copies that drift. The increment's intent
+— configure a deployment without editing code — is met either way.
+
+*No cached `get_settings()`.* The standard FastAPI pattern wraps settings in
+`lru_cache`, which freezes the environment at first call. That is the identical
+footgun deliberately avoided in `app/llm.py`, where caching a provider would have
+made a later `SEMCACHE_LLM_MODEL` change silently ignored — and that change is
+exactly how the 1b/3b demo switch works. `Settings()` is cheap; construct it
+where needed.
+
+*Snapshotting defaults off for Postgres.* Writing a JSON snapshot of a durable
+database is wasted work, and worse, it would silently cap the cache at whatever
+fits in one file. `effective_snapshot_path` returns the default path for the
+memory backend and `None` for Postgres, with an explicit
+`SEMCACHE_SNAPSHOT_PATH` overriding either way.
+
+*Existing env var names were preserved by construction.* `SEMCACHE_LLM_MODEL`,
+`SEMCACHE_LLM_HOST` and `SEMCACHE_POSTGRES_DSN` were already read directly by
+`OllamaProvider` and `PostgresBackend`. With prefix `SEMCACHE_`, the fields
+`llm_model` / `llm_host` / `postgres_dsn` resolve to those exact names, so
+adopting `Settings` broke nothing and needed no migration. There is a test
+asserting it.
+
+**Two bugs I wrote and caught before running anything:**
+
+The first draft of `config.py` had `from app.postgres import DEFAULT_DIMENSION,
+DEFAULT_TABLE` at module level — which imports `psycopg` and completely defeats
+the lazy import inside `build_backend` that exists three functions below it. The
+fix draws a line I hadn't articulated before: **`sentence_transformers` is a hard
+requirement so importing it eagerly is fine; `psycopg` is optional, and optional
+dependencies get imported lazily.** The two constants are now mirrored in
+`config.py` with a test asserting they match the real ones, so the duplication
+can't drift.
+
+The second: `get_default_embedder()` takes no arguments, so
+`get_default_embedder(settings.embedding_model)` would have failed immediately.
+`build_cache` now reuses the shared singleton when the configured model is the
+default (so a test session doesn't reload weights) and constructs a fresh
+embedder otherwise.
+
+**What I learned:** writing the lazy import and then immediately undermining it
+with an innocuous-looking `from app.postgres import <constant>` was a good
+reminder that import side effects don't care *why* you imported a module. A
+constant looks free; it isn't, if it lives in a module with a heavy import. The
+regression test now asserts `psycopg` stays out of `sys.modules` for the memory
+backend, which is a much more robust guard than remembering the rule.
+
+## 2026-08-28 — Increment 13 (Phase 2): Docker Compose stack
+
+**What:** `Dockerfile`, `.dockerignore`, and `docker-compose.yml` bundling the
+cache service with a pgvector-enabled Postgres. `docker compose up` now gets a
+working stack from nothing.
+
+**Verified cold**, from a wiped volume: healthy in ~12 s, schema and HNSW index
+created automatically on first connection, and a paraphrase served at 0.9287 —
+matching the increment 7 measurement for that pair exactly.
+
+```
+docker compose down -v          # remove the volume entirely
+docker compose up -d            # 12s to healthy
+curl PUT /cache  -> {"stored":true}
+curl POST /lookup -> {"hit":true,"match_type":"semantic","similarity":0.9287}
+```
+
+Configuration flows entirely through increment 12's `SEMCACHE_*` variables. No
+application code was needed to make the Postgres path work in a container, which
+is what those two increments were building toward.
+
+**Measured, not guessed:**
+
+| | |
+| --- | --- |
+| build time (cold) | 7m 15s |
+| image size | **2.34 GB** |
+| torch | 2.13.0**+cpu**, `cuda available: False`, **0** nvidia packages |
+| baked model | 88 MB in `HF_HOME` |
+| build context | ~1 MB (was 1.1 GB before `.dockerignore`) |
+
+I predicted 1.5–2 GB and it came in at 2.34. The breakdown is almost entirely
+irreducible library weight rather than build waste:
+
+```
+750 MB  torch          113 MB  transformers    109 MB  scipy
+ 74 MB  sympy           48 MB  sklearn          43 MB  numpy
+```
+
+Multi-stage would shave the pip metadata and little else, so the honest summary
+is that a CPU-only sentence-transformers service is a ~2 GB image and the CPU
+wheel index is what keeps it from being ~4.5 GB.
+
+**Two bugs, both found only by actually running the thing.**
+
+*I broke my own offline mode.* Setting `HF_HUB_OFFLINE=1` in the top `ENV` block
+applies to build steps too, so the `RUN` that downloads the model — the step that
+makes offline operation possible — was itself blocked from reaching
+huggingface.co. The build failed with `We couldn't connect to
+'https://huggingface.co'`. Moving the `ENV` to *after* the download fixed it.
+Neat little ordering trap: the guard for runtime sabotaged the build that the
+guard depends on.
+
+*Empty environment variables are not null.* The compose file set
+`SEMCACHE_SNAPSHOT_PATH: ""` intending "disabled". Pydantic parsed that into
+`Path("")`, which is `Path(".")` — a real path — so the service tried to load a
+snapshot from a directory:
+
+```
+Ignoring snapshot at .: [Errno 21] Is a directory: '.'
+```
+
+Increment 5's design held up here: `load_snapshot` logged and carried on rather
+than crashing, exactly as intended for a regenerable cache. But the intent was
+still wrong, and on shutdown it would have tried to *write* a snapshot onto a
+directory. Fixed properly with a `field_validator` treating empty or
+whitespace-only values as unset, plus three regression tests — because
+environment variables have no null, and `VAR=` is the natural way to express
+"off". **No unit test caught this**, because no test had ever passed an empty
+string; a container did, on the first try.
+
+**A third thing running it exposed:** the startup configuration summary added in
+increment 12 was invisible. uvicorn configures its own loggers but leaves the
+root logger without a handler, so application `INFO` records were dropped — the
+`WARNING` above got through only because Python's last-resort handler starts at
+WARNING. Added `logging.basicConfig` in `app/main.py`, which is a no-op if a
+host application has already configured logging. The line a container operator
+most wants to see first now actually appears:
+
+```
+INFO:  app.main - semantic cache starting: backend=postgres  threshold=0.8
+       max_size=1000  model=all-MiniLM-L6-v2  snapshot=disabled
+       dsn=postgresql://***@db:5432/semcache
+```
+
+**What I learned:** all three problems were invisible to 100 passing tests and
+appeared within minutes of running the real artifact. Two were mistakes in
+configuration I had written *in the same session* while explicitly reasoning
+about that configuration. Tests verify the code you thought to write a test for;
+running the thing verifies the composition. The `.dockerignore` number makes the
+same point from the other direction — 1.1 GB of build context would have been a
+silent tax on every build forever, and nothing but doing it would have shown it.

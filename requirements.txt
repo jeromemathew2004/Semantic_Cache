@@ -4,3 +4,9 @@ pytest
 httpx
 sentence-transformers
 numpy
+pydantic-settings
+
+# Postgres + pgvector backend (increment 11). Optional at runtime: the default
+# InMemoryBackend needs neither, and app/storage.py never imports them.
+psycopg[binary]
+pgvector

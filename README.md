@@ -46,6 +46,22 @@ model is slower than a cloud endpoint, which flatters the speedup ratio.
 
 ## Quickstart
 
+**The whole stack, including a pgvector database:**
+
+```bash
+docker compose up --build          # ~7 min the first time, ~12s after
+curl -X PUT http://localhost:8000/cache   -H 'content-type: application/json'   -d '{"prompt": "Why do we dream when we sleep?", "response": "Memory consolidation."}'
+
+curl -X POST http://localhost:8000/cache/lookup   -H 'content-type: application/json'   -d '{"prompt": "What is the reason humans dream during sleep?"}'
+# {"hit":true,"match_type":"semantic","similarity":0.9287,...}
+```
+
+That runs the Postgres + pgvector backend with the schema and HNSW index created
+on first connection. The image is ~2.3 GB — CPU-only torch and a baked-in
+embedding model are most of it.
+
+**Or locally, in-memory:**
+
 ```bash
 python -m venv .venv
 .venv/Scripts/activate        # Windows;  source .venv/bin/activate on macOS/Linux
@@ -86,7 +102,7 @@ SEMCACHE_LLM_MODEL=llama3.2:3b python examples/live_demo.py   # bigger gap
 python benchmarks/run_benchmark.py
 ```
 
-**Run the tests** (54 of them; none require Ollama):
+**Run the tests** (100 of them; none require Ollama or Postgres):
 
 ```bash
 pytest
@@ -172,19 +188,37 @@ when your *traffic mix* changes rather than when the cache does.
 
 ## Configuration
 
-| setting | where | default |
+Everything is set through `SEMCACHE_*` environment variables or a `.env` file
+(copy [`.env.example`](.env.example)). Real environment variables win over the
+file. With none of them set, the service behaves exactly as it did before
+configuration existed.
+
+| variable | default | notes |
 | --- | --- | --- |
-| similarity threshold | `Cache(threshold=...)` | `0.8` |
-| capacity (entries) | `Cache(max_size=...)` | `1000` |
-| snapshot path | `Cache.save_snapshot(path)` | `cache_snapshot.json` |
-| LLM model | `SEMCACHE_LLM_MODEL` env var, or `OllamaProvider(model=...)` | `llama3.2:1b` |
-| Ollama host | `SEMCACHE_LLM_HOST` env var, or `OllamaProvider(host=...)` | `http://localhost:11434` |
+| `SEMCACHE_BACKEND` | `memory` | `memory` or `postgres` |
+| `SEMCACHE_THRESHOLD` | `0.8` | 0.0–1.0 |
+| `SEMCACHE_MAX_SIZE` | `1000` | entries, not bytes |
+| `SEMCACHE_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | |
+| `SEMCACHE_SNAPSHOT_PATH` | `cache_snapshot.json` | off by default for `postgres` |
+| `SEMCACHE_POSTGRES_DSN` | — | required when backend is `postgres` |
+| `SEMCACHE_POSTGRES_TABLE` | `cache_entries` | |
+| `SEMCACHE_POSTGRES_DIMENSION` | `384` | must match the embedding model |
+| `SEMCACHE_LLM_MODEL` | `llama3.2:1b` | used by the demo, not the service |
+| `SEMCACHE_LLM_HOST` | `http://localhost:11434` | |
 
-LLM settings resolve constructor argument → environment variable → default, so
-switching models is a config change, not a code edit.
+So running against Postgres is no code change at all:
 
-Cache settings are still module constants in `app/cache.py` with per-instance
-overrides — moving them to a config file is planned, not done.
+```bash
+SEMCACHE_BACKEND=postgres SEMCACHE_POSTGRES_DSN=postgresql://postgres:pw@localhost:5433/semcache uvicorn app.main:app
+```
+
+`python -m app.config` prints the resolved configuration, with the DSN password
+redacted. Invalid settings — a threshold above 1, `backend=postgres` with no
+DSN — fail at startup with a readable message rather than on the first request.
+
+Constructing the library classes directly (`Cache(threshold=...)`,
+`OllamaProvider(model=...)`) still works and still takes precedence; the
+settings layer is for deployments.
 
 ---
 
@@ -194,6 +228,11 @@ overrides — moving them to a config file is planned, not done.
 app/
   cache.py         matching logic, LRU eviction, stats, JSON persistence
   storage.py       StorageBackend protocol + InMemoryBackend implementation
+  postgres.py      PostgresBackend — Postgres + pgvector, HNSW index
+  config.py        SEMCACHE_* settings + the cache factory
+Dockerfile         CPU-only torch, model baked in (~2.3 GB)
+docker-compose.yml api + pgvector Postgres, `docker compose up`
+  similarity.py    cosine_similarity — the vector comparison, numpy only
   embeddings.py    EmbeddingProvider protocol + sentence-transformers implementation
   llm.py           LLMProvider protocol + Ollama implementation
   main.py          FastAPI app: three endpoints, snapshot on startup/shutdown
@@ -202,7 +241,7 @@ benchmarks/
   run_benchmark.py hit rate, precision, latency, threshold sweep
 examples/
   live_demo.py     miss vs hit against a real Ollama model
-tests/             54 tests; none require Ollama or the network
+tests/             100 tests, +25 more when a Postgres DSN is set
 docs/              see below
 ```
 
@@ -229,12 +268,18 @@ an OpenAI/Anthropic provider is one new class rather than a restructure.
 This is a v1 built to be understood, not deployed. The limits are deliberate and
 documented rather than discovered later:
 
-- **Single process, in memory.** Two uvicorn workers means two independent
-  caches, each holding a fraction of the entries and each with its own copy of
-  the embedding model. Horizontal scaling currently makes the hit rate *worse*.
-- **Brute-force O(n) search.** No HNSW, no IVF, no vector database. Fine at the
-  default 1,000-entry capacity — the scan is a fraction of the embedding call it
-  already has to make — and the wrong choice somewhere around 50k–100k entries.
+- **In memory by default.** Two uvicorn workers means two independent caches,
+  each holding a fraction of the entries and each with its own copy of the
+  embedding model, so horizontal scaling makes the hit rate *worse*. The
+  Postgres backend fixes the sharing problem — workers pointed at one database
+  see one cache — but nothing wires it into the FastAPI app yet, so that is a
+  library-level capability rather than a deployment story.
+- **Brute-force O(n) search in the default backend.** Fine at the default
+  1,000-entry capacity — the scan is a fraction of the embedding call it already
+  has to make — and the wrong choice somewhere around 50k–100k entries. The
+  Postgres backend has a real HNSW index, at the cost of being *approximate*:
+  at scale it may not return the true nearest neighbour, and no test currently
+  reaches a scale where that shows up.
 - **The 0.8 threshold is not tuned against real traffic.** The benchmark's
   threshold sweep found 0.70 strictly better on this workload (same false
   positives, 2–3 points more hit rate, reproducible across seeds). It hasn't
