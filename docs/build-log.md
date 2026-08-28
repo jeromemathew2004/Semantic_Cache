@@ -423,3 +423,86 @@ removed from `CLAUDE.md`, so `build-log.md`, `decisions.md` and
 `architecture.md` are now the whole documentation set. The handful of
 references pointing into `concepts/` were rewritten to carry the explanation
 inline rather than link to a file that is no longer in the repository.
+
+## 2026-08-28 — Increment 9 (Phase 2): StorageBackend + EmbeddingProvider
+
+**What:** New `app/storage.py` holding a `StorageBackend` protocol, the
+`CacheEntry` dataclass (moved out of `app/cache.py`), a `SearchHit` result type,
+and `InMemoryBackend` as the reference implementation. `Cache` now holds a
+`StorageBackend` rather than an `OrderedDict`, and takes a `backend=` argument
+alongside the existing `embedder=`. `Embedder` renamed to `EmbeddingProvider`
+across four files.
+
+**Success criterion, met exactly:** 54 tests pass with **zero edits to any test
+file** — `git status tests/` is empty. The benchmark is also bit-identical:
+334 exact / 82 semantic / 84 miss, 83.2% hit rate, 5 false positives, and every
+row of the threshold sweep matches the pre-refactor run. That is what makes this
+a refactor rather than a rewrite, and it is checkable rather than asserted.
+
+**The constraint I found by looking rather than assuming.** Before writing
+anything I grepped the tests for what they actually touch, and found **19
+assertions reaching into `cache._store` directly**:
+
+```python
+assert "a" not in cache._store          # __contains__
+assert restored._store["a"].embedding   # __getitem__
+cache._store.clear()                    # clear()
+```
+
+So `InMemoryBackend` could not be an opaque interface — it had to stay
+mapping-like on `__contains__`, `__getitem__`, `__len__` and `clear()`, or the
+increment fails its own acceptance criterion. Those dunders are now part of the
+protocol, documented as deliberate rather than incidental. A keyed store
+genuinely *is* a mapping, so this isn't a compromise, but it constrained the
+interface before the first line was written and I would not have discovered it
+by reasoning about the design.
+
+**Resolving the three Phase-2 friction points flagged back in increment 8:**
+
+*Sync vs async.* I had flagged this as the thing that might force a breaking
+change, since network-backed stores usually want async. The resolution turned
+out to be simpler than expected: **don't go async.** `psycopg` and `redis-py`
+both ship capable sync clients, and FastAPI already runs sync route handlers in
+a threadpool, so a blocking backend call doesn't stall the event loop. Async
+would buy more concurrency per process and would break every existing test
+signature. Staying synchronous is a real commitment, not a dodge — and it's
+separable, so it can be revisited without redoing this work.
+
+*LRU policy.* `Cache` keeps deciding *when* to evict; the backend only provides
+the mechanism (`touch`, `evict_oldest`, `__len__`). Moving the policy wholesale
+into the backend would have risked losing increment 3's subtlety — that a
+semantic hit refreshes the recency of the *matched* key, not the one looked up.
+That's also why `touch()` is a separate protocol method from `get()`.
+
+*Storage vs search.* `search()` is part of `StorageBackend`. A backend that
+could only be iterated would force every comparison into Python, which is
+precisely what increment 11's pgvector backend exists to avoid — the whole point
+there is `ORDER BY embedding <=> query LIMIT 1` against an HNSW index. Adding
+search later would have been a breaking interface change. Note this diverges
+from `future-work/storage.md`, which argued for a separate `VectorIndex`; the
+Phase 2 plan names only `StorageBackend`, so search lives there.
+
+**One refinement to the agreed plan.** I had sketched
+`search(vector, threshold)`. It became `search(vector) -> SearchHit | None`,
+returning the nearest entry regardless of threshold, with `Cache` applying the
+cutoff. The reason is a behaviour the project already relies on: `LookupResult`
+reports the best similarity *even on a miss*, so a backend that filtered
+internally would discard the number needed to say how close the nearest entry
+was. A pgvector `ORDER BY ... LIMIT 1` returns the nearest regardless too, so
+nothing is lost.
+
+**A subtle ordering that had to be preserved.** The natural refactor is
+"embed the prompt, then search." The original code checks `if not self._store`
+*before* embedding, so a lookup against an empty cache costs microseconds rather
+than ~18 ms. Reordering would have quietly added an embedding call to every
+empty-cache miss — no test would have failed, and the live demo's first request
+would have silently gotten slower. Kept the check where it was, with a comment
+saying why.
+
+**What I learned:** the parts of this that were hard were not the parts I
+expected. Designing the protocol took minutes; the work was in finding what
+*already depended* on the thing being replaced. Increment 2's decision to make
+the embedder injectable also paid off again — the `EmbeddingProvider` half of
+this increment was essentially a rename, because the interface had existed since
+then. Half of increment 9 was done two months early by a decision made for a
+different reason.

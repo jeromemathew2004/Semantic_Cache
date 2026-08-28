@@ -22,7 +22,7 @@ class LLMProvider(Protocol):
 
     ``name`` identifies the model that produced a response — needed so callers
     can report which model ran (the demo prints it, and it's what a future cost
-    metric would key off). Same role as `Embedder.name`.
+    metric would key off). Same role as `EmbeddingProvider.name`.
     """
 
     name: str

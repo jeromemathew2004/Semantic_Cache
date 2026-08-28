@@ -15,7 +15,7 @@ Two phases, because they need different things from the embedder:
   reported; only hit rate and correctness are.
 
 Nothing in ``app/`` is modified or monkeypatched. The sweep works by injecting
-a different ``Embedder`` — which is exactly what that protocol exists for.
+a different ``EmbeddingProvider`` — which is exactly what that protocol exists for.
 """
 
 import argparse
@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.cache import DEFAULT_MAX_SIZE, SIMILARITY_THRESHOLD, Cache  # noqa: E402
-from app.embeddings import Embedder, get_default_embedder  # noqa: E402
+from app.embeddings import EmbeddingProvider, get_default_embedder  # noqa: E402
 from benchmarks.workload import Request, build_trace  # noqa: E402
 
 SWEEP_THRESHOLDS = (
@@ -47,7 +47,7 @@ class MemoizingEmbedder:
     run, where embedding cost is one of the things being measured.
     """
 
-    def __init__(self, inner: Embedder) -> None:
+    def __init__(self, inner: EmbeddingProvider) -> None:
         self._inner = inner
         self._vectors: dict[str, object] = {}
         self.name = inner.name
@@ -94,7 +94,7 @@ def run_trace(
     trace: list[Request],
     threshold: float,
     max_size: int,
-    embedder: Embedder | None = None,
+    embedder: EmbeddingProvider | None = None,
 ) -> tuple[Cache, list[Outcome], float]:
     """Replay the trace through a fresh cache, using the real wrapper pattern:
     look up, and on a miss call the 'LLM' and store the result.

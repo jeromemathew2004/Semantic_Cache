@@ -117,7 +117,9 @@ find an identical prompt anyway, since its similarity with itself is 1.0. It
 exists to skip the embedding call and the O(n) scan entirely for repeated
 prompts, which measured out at roughly **6,000x** cheaper.
 
-Entries are held in an `OrderedDict` that doubles as the LRU recency tracker.
+Storage sits behind a `StorageBackend` interface, so the same matching logic can
+run over an in-process store or a database. The default `InMemoryBackend` holds
+entries in an `OrderedDict` that doubles as the LRU recency tracker.
 Both exact *and* semantic hits refresh recency — an entry hit constantly through
 paraphrases but never by its literal string would otherwise look cold and get
 evicted, which would defeat the point of having semantic matching at all.
@@ -191,7 +193,8 @@ overrides — moving them to a config file is planned, not done.
 ```
 app/
   cache.py         matching logic, LRU eviction, stats, JSON persistence
-  embeddings.py    Embedder protocol + sentence-transformers implementation
+  storage.py       StorageBackend protocol + InMemoryBackend implementation
+  embeddings.py    EmbeddingProvider protocol + sentence-transformers implementation
   llm.py           LLMProvider protocol + Ollama implementation
   main.py          FastAPI app: three endpoints, snapshot on startup/shutdown
 benchmarks/
@@ -203,9 +206,10 @@ tests/             54 tests; none require Ollama or the network
 docs/              see below
 ```
 
-Both `Embedder` and `LLMProvider` are `typing.Protocol`s naming only what the
-project actually depends on. Neither mentions a vendor, so swapping in a
-different embedding model or an OpenAI/Anthropic provider is one new class.
+`StorageBackend`, `EmbeddingProvider` and `LLMProvider` are `typing.Protocol`s
+naming only what the project actually depends on. None of them mentions a
+vendor, so swapping in a database-backed store, a different embedding model, or
+an OpenAI/Anthropic provider is one new class rather than a restructure.
 
 ---
 

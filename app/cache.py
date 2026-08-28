@@ -2,14 +2,14 @@ import json
 import logging
 import os
 import time
-from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
 
-from app.embeddings import Embedder, cosine_similarity, get_default_embedder
+from app.embeddings import EmbeddingProvider, get_default_embedder
+from app.storage import CacheEntry, InMemoryBackend, StorageBackend
 
 logger = logging.getLogger(__name__)
 
@@ -19,11 +19,19 @@ LATENCY_BUCKETS = ("exact", "semantic", "miss")
 SNAPSHOT_VERSION = 1
 DEFAULT_SNAPSHOT_PATH = Path("cache_snapshot.json")
 
-
-@dataclass
-class CacheEntry:
-    response: str
-    embedding: np.ndarray
+# `CacheEntry` now lives in app/storage.py — it's the unit the storage layer
+# stores, not something the matching logic owns. Re-exported here so
+# `from app.cache import CacheEntry` keeps working.
+__all__ = [
+    "Cache",
+    "CacheEntry",
+    "LatencyStats",
+    "LookupResult",
+    "SIMILARITY_THRESHOLD",
+    "DEFAULT_MAX_SIZE",
+    "DEFAULT_SNAPSHOT_PATH",
+    "SNAPSHOT_VERSION",
+]
 
 
 @dataclass
@@ -60,11 +68,12 @@ class Cache:
 
     def __init__(
         self,
-        embedder: Embedder | None = None,
+        embedder: EmbeddingProvider | None = None,
         threshold: float = SIMILARITY_THRESHOLD,
         max_size: int = DEFAULT_MAX_SIZE,
+        backend: StorageBackend | None = None,
     ) -> None:
-        self._store: OrderedDict[str, CacheEntry] = OrderedDict()
+        self._store: StorageBackend = backend if backend is not None else InMemoryBackend()
         self._embedder = embedder if embedder is not None else get_default_embedder()
         self.hits = 0
         self.misses = 0
@@ -75,14 +84,20 @@ class Cache:
 
     def put(self, prompt: str, response: str) -> None:
         is_new_key = prompt not in self._store
-        self._store[prompt] = CacheEntry(
-            response=response, embedding=self._embedder.embed(prompt)
+        self._store.put(
+            prompt,
+            CacheEntry(response=response, embedding=self._embedder.embed(prompt)),
         )
-        self._store.move_to_end(prompt)
 
+        # Eviction *policy* stays here rather than moving into the backend: the
+        # backend provides the mechanism (evict_oldest), but when to invoke it —
+        # only after a genuinely new key pushed the store over capacity — is a
+        # cache concern, and keeping it here is what preserves the increment 3
+        # semantics that a semantic hit refreshes a different key than the one
+        # looked up.
         if is_new_key and len(self._store) > self.max_size:
-            self._store.popitem(last=False)
-            self.evictions += 1
+            if self._store.evict_oldest() is not None:
+                self.evictions += 1
 
     def lookup(self, prompt: str) -> LookupResult:
         """Time the lookup and file the result under the bucket it landed in.
@@ -98,40 +113,40 @@ class Cache:
     def _lookup(self, prompt: str) -> LookupResult:
         exact = self._store.get(prompt)
         if exact is not None:
-            self._store.move_to_end(prompt)
+            self._store.touch(prompt)
             self.hits += 1
             return LookupResult(
                 response=exact.response, hit=True, match_type="exact", similarity=1.0
             )
 
+        # Checked before embedding, not after: an empty store has nothing to
+        # compare against, so paying for an embedding call would be pure waste.
+        # This ordering is why a first-ever lookup costs microseconds.
         if not self._store:
             self.misses += 1
             return LookupResult(response=None, hit=False, match_type=None, similarity=None)
 
-        query_embedding = self._embedder.embed(prompt)
-        best_key = None
-        best_entry = None
-        best_similarity = -1.0
-        for key, entry in self._store.items():
-            similarity = cosine_similarity(query_embedding, entry.embedding)
-            if similarity > best_similarity:
-                best_similarity = similarity
-                best_key = key
-                best_entry = entry
+        best = self._store.search(self._embedder.embed(prompt))
 
-        if best_similarity >= self.threshold:
-            self._store.move_to_end(best_key)
+        # The threshold is applied here rather than inside the backend, so the
+        # best score is still available to report on a miss — that's how a
+        # caller sees *how close* the nearest entry was.
+        if best is not None and best.similarity >= self.threshold:
+            self._store.touch(best.key)
             self.hits += 1
             return LookupResult(
-                response=best_entry.response,
+                response=best.entry.response,
                 hit=True,
                 match_type="semantic",
-                similarity=best_similarity,
+                similarity=best.similarity,
             )
 
         self.misses += 1
         return LookupResult(
-            response=None, hit=False, match_type=None, similarity=best_similarity
+            response=None,
+            hit=False,
+            match_type=None,
+            similarity=None if best is None else best.similarity,
         )
 
     @property
@@ -226,7 +241,7 @@ class Cache:
                 )
 
             dim = snapshot["embedding_dim"]
-            restored: OrderedDict[str, CacheEntry] = OrderedDict()
+            restored: list[tuple[str, CacheEntry]] = []
             for item in snapshot["entries"]:
                 embedding = np.array(item["embedding"], dtype=np.float32)
                 if dim is not None and embedding.size != dim:
@@ -234,8 +249,11 @@ class Cache:
                         f"entry {item['prompt']!r} has {embedding.size} dimensions, "
                         f"expected {dim}"
                     )
-                restored[item["prompt"]] = CacheEntry(
-                    response=item["response"], embedding=embedding
+                restored.append(
+                    (
+                        item["prompt"],
+                        CacheEntry(response=item["response"], embedding=embedding),
+                    )
                 )
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Ignoring snapshot at %s: %s", path, exc)
@@ -243,21 +261,19 @@ class Cache:
 
         # A snapshot written under a larger max_size would otherwise leave the
         # cache over capacity indefinitely — put() only evicts one entry per
-        # new key, so it wouldn't self-correct for a very long time.
-        trimmed = 0
-        while len(restored) > self.max_size:
-            restored.popitem(last=False)
-            trimmed += 1
-        if trimmed:
+        # new key, so it wouldn't self-correct for a very long time. Entries are
+        # oldest-first, so keeping the tail keeps the most recently used.
+        if len(restored) > self.max_size:
             logger.info(
                 "Dropped %d oldest entries from %s to fit max_size=%d",
-                trimmed,
+                len(restored) - self.max_size,
                 path,
                 self.max_size,
             )
+            restored = restored[-self.max_size :]
 
-        # Swapped in only once it's fully built, so a partial failure above
-        # leaves whatever was already cached untouched.
-        self._store = restored
+        # Handed to the backend only once fully built, so a partial failure
+        # above leaves whatever was already cached untouched.
+        self._store.restore(restored)
         logger.info("Loaded %d cache entries from %s", len(self._store), path)
         return len(self._store)

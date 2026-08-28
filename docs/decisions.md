@@ -403,3 +403,84 @@ semantic cache, where the ability to return a *wrong* answer is the property
 that separates it from an exact-match cache and therefore the first thing a
 reader should be told. Every limitation listed links onward to
 `future-work/`, so the section reads as scoping rather than apology.
+
+## `StorageBackend` is synchronous (2026-08-28)
+
+The storage protocol's methods are ordinary synchronous functions. Async is the
+reflexive choice for anything network-backed, and it was the friction point
+flagged before Phase 2 began as most likely to force a breaking change — the
+Phase 2 plan requires that increment 9 be "a refactor, not a rewrite," with every
+existing test passing unchanged, and converting `Cache.lookup`/`put` to
+coroutines would change every caller and every test signature at once. It turns
+out not to be necessary: `psycopg` and `redis-py` both ship capable synchronous
+clients, and FastAPI runs sync route handlers in a threadpool, so a blocking
+backend call does not stall the event loop. What async would actually buy is
+higher concurrency per process — real, but a separable decision that can be
+taken later without redoing this work. The cost of the choice is that a future
+high-throughput deployment pays threadpool overhead rather than getting true
+async I/O.
+
+## `search()` belongs to `StorageBackend`, not a separate index (2026-08-28)
+
+`StorageBackend` exposes `search(vector) -> SearchHit | None` alongside the
+key-value operations. The alternative, argued for in `future-work/storage.md`,
+is a distinct `VectorIndex` abstraction so that durability and similarity search
+stay separable — a Postgres-for-storage plus hnswlib-in-RAM combination is then
+expressible. It was rejected here for two reasons. First, the Phase 2 plan names
+only `StorageBackend`, and inventing a second abstraction nobody asked for is
+exactly the speculative structure this project avoids. Second, and decisively, a
+backend that could only be *iterated* would force every similarity comparison
+into Python, which is precisely what the planned pgvector backend exists to
+avoid — that backend's entire value is pushing the nearest-neighbour query into
+SQL against an HNSW index. Adding `search` to the protocol later would be a
+breaking change to every implementation, so it goes in from the start.
+
+## The backend returns the nearest entry; `Cache` applies the threshold (2026-08-28)
+
+`search()` takes only a vector and returns the single nearest entry with its
+score, regardless of whether that score clears the similarity threshold. Pushing
+the threshold into the backend looks tempting — a SQL backend could filter in
+the query and return less data — but it would discard information the project
+already depends on: `LookupResult` reports the best similarity *even on a miss*,
+which is what lets a caller see how close the nearest entry was, and what the
+benchmark's threshold sweep post-processes. Keeping the cutoff in `Cache` also
+keeps all matching policy in one place. Nothing is lost on the SQL side, since
+`ORDER BY embedding <=> query LIMIT 1` returns the nearest row regardless of any
+threshold anyway.
+
+## Eviction policy stays in `Cache`; the backend supplies the mechanism (2026-08-28)
+
+The backend exposes `touch(key)`, `evict_oldest()` and `__len__`, but the
+decision of *when* to evict — only after a genuinely new key pushed the store
+past `max_size` — remains in `Cache.put`. Moving the whole policy into the
+backend is attractive because real stores have their own eviction (Redis has
+`maxmemory-policy allkeys-lru`; Postgres would need an `ORDER BY last_used_at`
+query), and it would let each backend use its native mechanism. It was rejected
+for this increment because the policy carries a subtlety that is easy to lose in
+translation: a *semantic* hit refreshes the recency of the entry that matched,
+which is not the key that was looked up. That is why `touch()` is a separate
+protocol method rather than a side effect of `get()` — the two take different
+keys. Revisit if a backend's native eviction turns out to be materially cheaper.
+
+## `InMemoryBackend` is deliberately mapping-like (2026-08-28)
+
+`__contains__`, `__getitem__`, `__len__` and `clear()` are part of the
+`StorageBackend` protocol rather than implementation details of the in-memory
+version. The immediate reason is empirical: 19 assertions across the existing
+test suite read `cache._store` as a mapping (`"a" not in cache._store`,
+`restored._store["a"].embedding`, `cache._store.clear()`), and the increment's
+acceptance criterion was that no test file change. The broader justification is
+that a keyed store genuinely is a mapping, and these operations are cheap to
+provide in any backend — `__contains__` is a `SELECT 1`, `__len__` a `COUNT`.
+The honest caveat is that `__len__` is O(1) in memory and a table scan or an
+estimate in SQL, so a future backend may want `Cache` to stop calling it on
+every `put`; noted rather than pre-solved.
+
+## `CacheEntry` moved from `app/cache.py` to `app/storage.py` (2026-08-28)
+
+The entry dataclass now lives with the storage layer, since it is the unit the
+storage layer stores rather than something the matching logic owns — and
+`StorageBackend` cannot reference it without either living in the same module or
+importing from `app.cache`, which would invert the dependency. `app/cache.py`
+re-exports it via `__all__` so `from app.cache import CacheEntry` keeps working
+for any caller written against the old location.

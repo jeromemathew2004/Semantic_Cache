@@ -23,7 +23,7 @@ and how to compare two vectors. Kept separate from `app/cache.py` so the
 cache's matching *logic* (exact-then-semantic, threshold, bookkeeping)
 doesn't depend on which embedding model produced the vectors.
 
-- **`Embedder`** (a `typing.Protocol`) — the contract `Cache` actually
+- **`EmbeddingProvider`** (a `typing.Protocol`) — the contract `Cache` actually
   depends on: anything with an `embed(text) -> np.ndarray` method and a
   `name` attribute. Using a `Protocol` instead of an abstract base class
   means a new embedder doesn't need to inherit from anything, just match
@@ -41,7 +41,7 @@ doesn't depend on which embedding model produced the vectors.
 - **`get_default_embedder()`** — a lazily-initialized module-level
   singleton. The model isn't loaded when `app.embeddings` is *imported*,
   only the first time an embedding is actually needed, and every caller
-  that doesn't supply its own `Embedder` shares that one loaded model
+  that doesn't supply its own `EmbeddingProvider` shares that one loaded model
   instead of each paying the load cost separately (this matters for
   tests, which construct many `Cache()` instances in one process).
 - **`cosine_similarity(a, b)`** — the raw formula (`dot(a, b) /
@@ -60,9 +60,61 @@ standard lazy-singleton pattern, but it does mean the *first* call to
 (visible as the "Loading weights" progress bar), while every call after
 that is fast.
 
-**Connections:** imported by `app/cache.py` only. Nothing else in the
-project touches `sentence_transformers` directly — if the embedding
+**Connections:** imported by `app/cache.py` (for `EmbeddingProvider` and
+`get_default_embedder`) and `app/storage.py` (for `cosine_similarity`). Nothing
+else in the project touches `sentence_transformers` directly — if the embedding
 source ever changes, this is the one file that needs a new class.
+
+## `app/storage.py`
+
+**Purpose:** where entries live and how they are searched. Added in increment 9
+(Phase 2) to stop `Cache` depending on a concrete container, so the same
+matching logic can run over an in-process `OrderedDict` or a Postgres table with
+a pgvector index.
+
+- **`class CacheEntry`** (dataclass) — the stored payload: `response` plus the
+  `embedding` computed from the prompt at write time. Moved here from
+  `app/cache.py`, since it is the unit *storage* stores; `app/cache.py`
+  re-exports it so existing imports keep working.
+- **`class SearchHit`** (dataclass) — `key`, `entry`, `similarity`: the nearest
+  stored entry to a query vector and how near it was. Returned **regardless of
+  any threshold**, which is deliberate — `Cache` reports the best similarity
+  even on a miss, so a backend that filtered internally would throw away the
+  number needed to say how close the nearest entry was.
+- **`StorageBackend`** (a `typing.Protocol`) — the contract: `get`, `put`,
+  `touch`, `evict_oldest`, `search`, `items`, `restore`, `clear`, and the
+  mapping dunders `__len__` / `__contains__` / `__getitem__`.
+- **`class InMemoryBackend`** — the reference implementation, wrapping an
+  `OrderedDict`. `search` is the brute-force cosine scan that used to live
+  inline in `Cache._lookup`, moved here unchanged.
+
+**Non-obvious bits:**
+- **The protocol is synchronous**, which is a deliberate commitment rather than
+  an oversight. `psycopg` and `redis-py` both ship capable sync clients, and
+  FastAPI runs sync route handlers in a threadpool, so a blocking backend call
+  doesn't stall the event loop. Async would change every caller and every test
+  at once; see `docs/decisions.md`.
+- **`touch()` is separate from `get()`** because the key whose recency is
+  refreshed is not always the key that was looked up: a semantic hit refreshes
+  the *matched* entry. Folding recency into `get` would quietly break the
+  increment 3 behaviour.
+- **`search()` is part of storage rather than a separate `VectorIndex`.** A
+  backend that could only be iterated would force every comparison into Python,
+  which is exactly what a pgvector backend exists to avoid. Adding it later
+  would have been a breaking change to every implementation.
+- **The mapping dunders are part of the contract, not incidental.** 19
+  assertions in the existing test suite read `cache._store` as a mapping
+  (`"a" not in cache._store`, `restored._store["a"].embedding`,
+  `cache._store.clear()`), and increment 9's acceptance criterion was that no
+  test file change. They are also cheap in any backend — `__contains__` is a
+  `SELECT 1`. The caveat is `__len__`, which is O(1) in memory but a `COUNT` in
+  SQL, and `Cache.put` calls it on every insert.
+- **Eviction policy is not here.** The backend offers `evict_oldest()` as a
+  mechanism; `Cache` decides when to call it.
+
+**Connections:** imports `cosine_similarity` from `app/embeddings.py`. Imported
+by `app/cache.py`. Deliberately knows nothing about `Cache`, thresholds, or
+statistics — the dependency runs one way.
 
 ## `app/cache.py`
 
@@ -70,11 +122,15 @@ source ever changes, this is the one file that needs a new class.
 bookkeeping, kept separate from both the HTTP layer and the embedding
 implementation.
 
-### `class CacheEntry` and `class LookupResult` (dataclasses)
+### `class LookupResult` (dataclass)
 
-`CacheEntry` is what's actually stored per prompt: the `response` string
-plus its `embedding` (computed once, at `put()` time, not recomputed on
-every lookup). `LookupResult` is what `lookup()` returns — `response`,
+`CacheEntry` — the `response` plus its `embedding`, computed once at `put()`
+time and not recomputed per lookup — **moved to `app/storage.py` in increment
+9**, since it's the unit the storage layer stores rather than something the
+matching logic owns. `app/cache.py` re-exports it through `__all__`, so
+`from app.cache import CacheEntry` still works.
+
+`LookupResult` is what `lookup()` returns — `response`,
 `hit`, `match_type` (`"exact"` / `"semantic"` / `None`), and
 `similarity`. Bundling all four into one object (rather than `lookup()`
 returning just the response, as increment 1's `get()` did) exists
@@ -100,39 +156,42 @@ tradeoff was taken for now.
 
 ### `class Cache`
 
-Holds an `OrderedDict[str, CacheEntry]` (still keyed by exact prompt
-string, for the fast path below) plus `hits`/`misses`/`evictions`
-counters, a `latency` dict of `LatencyStats` keyed by outcome, a
-`threshold`, a `max_size`, and an injected `_embedder` (an
-`Embedder`; see `app/embeddings.py`). The store is an `OrderedDict`
-instead of a plain `dict` specifically so it can double as the LRU
-recency tracker — `OrderedDict` preserves insertion order and lets that
-order be rearranged in O(1), which is exactly what "least recently used"
-needs. See `docs/decisions.md` for why this over a hand-rolled linked
-list.
+Holds a `StorageBackend` in `_store` (see `app/storage.py`) plus
+`hits`/`misses`/`evictions` counters, a `latency` dict of `LatencyStats` keyed
+by outcome, a `threshold`, a `max_size`, and an injected `_embedder` (an
+`EmbeddingProvider`; see `app/embeddings.py`). As of increment 9 the store is an
+interface rather than an `OrderedDict` — `Cache` no longer knows whether entries
+live in this process or in a database. `InMemoryBackend` is the default and
+still uses an `OrderedDict` internally, for the same reason as before: it
+doubles as the LRU recency tracker, preserving insertion order and allowing
+O(1) rearrangement.
+
+`Cache` keeps the eviction *policy* (when to evict) while the backend provides
+the *mechanism* (`touch`, `evict_oldest`, `__len__`), and it applies the
+similarity threshold itself rather than delegating it — both deliberate, see
+`docs/decisions.md`.
 
 - **`__init__(embedder=None, threshold=SIMILARITY_THRESHOLD,
-  max_size=DEFAULT_MAX_SIZE)`** — if no embedder is passed, falls back
-  to the shared `get_default_embedder()` singleton rather than
+  max_size=DEFAULT_MAX_SIZE, backend=None)`** — if no embedder is passed,
+  falls back to the shared `get_default_embedder()` singleton rather than
   constructing a new one, so creating many `Cache()` instances (as the
-  test suite does) doesn't reload the model each time. `threshold`
+  test suite does) doesn't reload the model each time. If no `backend` is
+  passed it constructs a fresh `InMemoryBackend`, so `Cache()` behaves
+  exactly as it did before increment 9. `threshold`
   defaults to `SIMILARITY_THRESHOLD = 0.8` and `max_size` defaults to
   `DEFAULT_MAX_SIZE = 1000` — both explicit, documented placeholders
   (see `docs/decisions.md`), not tuned values, and both overridable per
   instance (tests use small `max_size` values like `1` or `2` to
   exercise eviction without writing hundreds of entries).
 - **`put(prompt, response)`** — embeds the prompt via `self._embedder`
-  and stores a `CacheEntry`. Still overwrite-on-duplicate (dict
-  assignment does this for free), but now also calls
-  `self._store.move_to_end(prompt)` unconditionally, so a `put()` —
-  whether it's a fresh key or an overwrite — always marks that key as
-  most-recently-used. Eviction is checked *only* when the key was new
-  (`is_new_key`, captured before the insert): if the store is now over
-  `max_size`, `self._store.popitem(last=False)` removes the oldest
-  (least-recently-used) entry and `self.evictions` is incremented. The
-  `is_new_key` check matters because an overwrite doesn't grow the
-  store, so checking size there could evict something on a call that
-  added nothing.
+  and hands a `CacheEntry` to `self._store.put()`, which is
+  overwrite-on-duplicate and marks the key most-recently-used in one step.
+  Eviction is checked *only* when the key was new (`is_new_key`, captured
+  before the insert): if the store is now over `max_size`,
+  `self._store.evict_oldest()` removes the least-recently-used entry and
+  `self.evictions` is incremented. The `is_new_key` check matters because an
+  overwrite doesn't grow the store, so checking size there could evict
+  something on a call that added nothing.
 - **`lookup(prompt)`** — as of increment 4, a thin timing wrapper. It records
   `time.perf_counter()`, delegates to `_lookup()`, and files the elapsed
   milliseconds into `self.latency[result.match_type or "miss"]`. That expression
@@ -144,29 +203,32 @@ list.
   specifically (not `time()` or `monotonic()`) because it's monotonic *and* the
   highest-resolution clock available, which matters when the fast path completes
   in ~15 microseconds.
-- **`_lookup(prompt)`** — the actual two-tier search, unchanged from increment 3
-  apart from the rename, with recency side-effects on both branches:
-  1. Exact-dict check first (`self._store.get(prompt)`) — `O(1)`. On a
-     hit, `self._store.move_to_end(prompt)` marks it as just-used, and
+- **`_lookup(prompt)`** — the two-tier search. Same logic as before increment 9;
+  the scan itself now lives in the backend:
+  1. Exact-key check first (`self._store.get(prompt)`) — `O(1)`. On a
+     hit, `self._store.touch(prompt)` marks it as just-used, and
      `similarity` is hardcoded to `1.0` rather than actually computed,
      since there's nothing to compute (the string matched a stored
      string). This also means an exact-match lookup never calls the
      embedder at all.
-  2. If no exact match and the store isn't empty, embeds the query
-     *once* and brute-force-scans every stored `(key, CacheEntry)` pair
-     (iterating `.items()`, not just `.values()`, specifically so the
-     *key* of the best match is available afterward), computing
-     `cosine_similarity` against each and keeping the best. If the best
-     score is `>= self.threshold`, it's a `"semantic"` hit —
-     `self._store.move_to_end(best_key)` marks the *matched entry*
-     (not the query string, which isn't a key) as just-used. Otherwise
-     it's a miss — the best score found is still returned as
-     `similarity` even on a miss, so a caller can see *how close* the
-     nearest entry was, but a miss never touches recency, since nothing
-     was actually used.
-  Every branch updates `hits` or `misses` exactly once, same principle
-  as increment 1's `get()` (bookkeeping lives in one place, can't be
-  forgotten by a caller). Semantic hits refreshing recency (not just
+  2. **The emptiness check happens before embedding**, not after. An empty
+     store has nothing to compare against, so embedding first would be pure
+     waste — this ordering is why a first-ever lookup costs microseconds
+     rather than ~18 ms, and it is easy to lose when refactoring.
+  3. Otherwise embeds the query *once* and calls `self._store.search()`,
+     which returns the nearest `SearchHit` (key, entry, similarity) or
+     `None`. If the score is `>= self.threshold` it's a `"semantic"` hit —
+     `self._store.touch(best.key)` marks the *matched entry* (not the query
+     string, which isn't a key) as just-used. Otherwise it's a miss, and the
+     best score found is still returned as `similarity`, so a caller can see
+     *how close* the nearest entry was. A miss never touches recency, since
+     nothing was actually used.
+
+  The threshold comparison stays here rather than moving into `search()`
+  precisely so that near-miss score stays available — see
+  `docs/decisions.md`. Every branch updates `hits` or `misses` exactly once,
+  same principle as increment 1's `get()` (bookkeeping lives in one place,
+  can't be forgotten by a caller). Semantic hits refreshing recency (not just
   exact hits) is deliberate — see `docs/decisions.md` for why.
 - **`size`** / **`hit_rate`** (properties) — unchanged from increment 1.
   `evictions` is a plain counter attribute (like `hits`/`misses`), not a
@@ -227,10 +289,12 @@ list.
   1000-entry cache is roughly 8.6 MB. That's the deliberate cost of not
   spending ~23 seconds re-embedding on every start.
 
-**Connections:** imports `Embedder`, `cosine_similarity`, and
-`get_default_embedder` from `app/embeddings.py`, and `OrderedDict` from
-the stdlib `collections`. Imported by `app/main.py` (`from app.cache
-import Cache`) and directly by `tests/test_cache.py`.
+**Connections:** imports `EmbeddingProvider` and `get_default_embedder` from
+`app/embeddings.py`, and `CacheEntry`, `InMemoryBackend` and `StorageBackend`
+from `app/storage.py`. As of increment 9 it no longer imports `OrderedDict` or
+`cosine_similarity` — both moved down into the storage layer. Imported by
+`app/main.py` (`from app.cache import Cache`) and directly by
+`tests/test_cache.py` and `tests/test_persistence.py`.
 
 ## `app/llm.py`
 
@@ -245,7 +309,7 @@ that turns a prompt into text" rather than on Ollama.
   point — an `OpenAIProvider` or `AnthropicProvider` is a new class that sets
   `name` and implements `call`, with no change to the protocol or its callers.
   `name` exists so callers can report which model produced an answer (the demo
-  prints it), mirroring `Embedder.name`.
+  prints it), mirroring `EmbeddingProvider.name`.
 - **`class LLMError`** — raised for any failure to get a completion.
   Deliberately *not* named after Ollama: a caller handling "the LLM didn't
   answer" shouldn't have to catch a provider-specific exception, or change its
@@ -426,9 +490,9 @@ It runs in **two phases**, because they need different things from the embedder:
    per replay. Only hit rate and correctness are reported; the report says
    explicitly that latency there is meaningless.
 
-- **`class MemoizingEmbedder`** — wraps a real `Embedder` and caches vectors by
+- **`class MemoizingEmbedder`** — wraps a real `EmbeddingProvider` and caches vectors by
   text, exposing the same `embed()` / `name` shape. Nine lines, and the first
-  time the `Embedder` protocol from increment 2 has been used for something
+  time the `EmbeddingProvider` protocol from increment 2 has been used for something
   other than a test — it is injected via the existing `Cache(embedder=...)`
   parameter, with no change to `app/`.
 - **`class Outcome`** — what actually happened for one request: the `Request`,
@@ -461,7 +525,7 @@ It runs in **two phases**, because they need different things from the embedder:
   unfixed deliberately: that is a change to `Cache`, not to a benchmark.
 
 **Connections:** imports `Cache`, `SIMILARITY_THRESHOLD` and `DEFAULT_MAX_SIZE`
-from `app.cache`, `Embedder` and `get_default_embedder` from `app.embeddings`,
+from `app.cache`, `EmbeddingProvider` and `get_default_embedder` from `app.embeddings`,
 and the corpus from `benchmarks/workload.py`. Inserts the repository root on
 `sys.path` so `app` resolves when the file is run directly as a script. Nothing
 imports it.

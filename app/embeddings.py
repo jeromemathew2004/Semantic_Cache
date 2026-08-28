@@ -4,7 +4,7 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 
 
-class Embedder(Protocol):
+class EmbeddingProvider(Protocol):
     """Anything that turns text into a vector can be swapped in here. ``name``
     identifies which model produced a vector, so a persisted embedding can be
     checked against the embedder that's about to compare it — vectors from two
@@ -24,10 +24,10 @@ class SentenceTransformerEmbedder:
         return self._model.encode(text)
 
 
-_default_embedder: Embedder | None = None
+_default_embedder: EmbeddingProvider | None = None
 
 
-def get_default_embedder() -> Embedder:
+def get_default_embedder() -> EmbeddingProvider:
     global _default_embedder
     if _default_embedder is None:
         _default_embedder = SentenceTransformerEmbedder()
