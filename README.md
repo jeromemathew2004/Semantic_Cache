@@ -114,6 +114,46 @@ export OPENAI_API_KEY=sk-...
 python examples/openai_demo.py
 ```
 
+---
+
+## Using it from Python
+
+The API above is what a proxy or another service calls. From Python, the
+pattern is five lines — look up, and on a miss call your model and store
+the answer:
+
+```python
+from app.cache import Cache
+
+cache = Cache()
+
+def ask(prompt: str) -> str:
+    result = cache.lookup(prompt)
+    if result.hit:
+        return result.response          # ~0.003 ms exact, ~18.7 ms semantic
+
+    response = your_llm.call(prompt)  # only reached on a miss
+    cache.put(prompt, response)
+    return response
+```
+
+That is the whole integration. `cache.lookup()` never calls the model
+itself — it returns a miss and leaves the call to you — so the cache
+never needs your API key, your prompt format, or your streaming
+setup, and swapping models is a change to `ask()` rather than to
+the cache.
+
+The trade is that every call site does those explicitly. The
+alternative — an OpenAI-compatible proxy you point your existing
+client at, with zero code change — is the more attractive shape and
+is not built. See
+[`docs/future-work/interfaces.md`](docs/future-work/interfaces.md).
+
+`examples/live_demo.py` and `examples/postgres_demo.py` are this
+pattern against a real model.
+
+---
+
 **Run the benchmark** (~7 seconds, no network, no API key):
 
 ```bash
@@ -275,6 +315,7 @@ examples/
   openai_demo.py    the cache in front of a hosted API
 tests/             114 tests, +25 more when a Postgres DSN is set
 docs/              see below
+LICENSE            MIT
 ```
 
 `StorageBackend`, `EmbeddingProvider` and `LLMProvider` are `typing.Protocol`s
@@ -293,6 +334,7 @@ an OpenAI/Anthropic provider is one new class rather than a restructure.
 | [`docs/decisions.md`](docs/decisions.md) | every design tradeoff, including the ones rejected and why |
 | [`docs/build-log.md`](docs/build-log.md) | dated entry per increment: what, why, what I learned |
 | [`docs/future-work/`](docs/future-work/) | design notes for a production version — pluggable storage, HNSW/IVF indexing, sharding, observability, security, deployment. **Not implemented.** |
+| [`LICENSE`](LICENSE) | MIT |
 
 ---
 
