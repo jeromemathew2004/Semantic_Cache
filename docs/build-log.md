@@ -984,3 +984,77 @@ about, and a contributor's only feedback would have been whether the app seemed
 to work. The measurable difference between those two situations was one
 `pytest.fixture(params=...)` written two increments earlier for a different
 reason.
+
+## 2026-08-29 — Increment 16 (Phase 2): examples/
+
+**What:** `app/openai.py` (a second `LLMProvider`), `tests/test_openai.py`
+(14 tests), and two new scripts — `examples/postgres_demo.py` and
+`examples/openai_demo.py` — plus `examples/README.md`. `live_demo.py`
+was left alone; it is referenced from three docs and renaming it for
+naming symmetry is not worth breaking them.
+
+**The three scripts each show something the others don't:**
+
+| script | shows | verified |
+| --- | --- | --- |
+| `live_demo.py` | miss vs. hit against a real model | ✅ 326x / 1021x |
+| `postgres_demo.py` | the cache outliving the process | ✅ measured below |
+| `openai_demo.py` | a hosted API behind the cache | ❌ never run |
+
+**`postgres_demo.py` is the one worth having.** `live_demo.py` shows a
+hit within a single run, which the in-memory backend does perfectly
+well. Nothing demonstrated the actual justification for increment 11's
+database backend: that the cache survives the process that filled it.
+Run twice, in separate processes:
+
+```
+run 1 (--reset)  entries: 0 already stored
+                 prompt     MISS  3.6 ms  - calling the model
+                 paraphrase HIT   45.2 ms  semantic, similarity 0.9287
+
+run 2            entries: 1 already stored
+                 prompt     HIT   7.4 ms   exact
+                 paraphrase HIT   68.0 ms  semantic, similarity 0.9287
+```
+
+Run 2 makes **zero model calls** and answers both prompts from a row a
+*previous process* wrote. That is the claim the database backend exists
+to support, and until now nothing in the repository demonstrated it end
+to end.
+
+**`OpenAIProvider` is written with `httpx`, not the `openai` SDK.** The
+SDK gives retries, streaming and typed errors; this provider uses none
+of them. The request is one POST with a bearer token, and `httpx` is
+already a dependency because `OllamaProvider` uses it. A seventh direct
+dependency for one HTTP call is not a trade this project makes.
+
+Two details worth the space they take:
+
+- **The API key is read at call time, not stored at construction.** A key
+  exported after the provider is built still works, and constructing a
+  provider without a key is not itself an error — the failure belongs at
+  the call, where the message can say what to do about it.
+- **A null `content` raises rather than caching `""`.** A refusal or a
+  tool call comes back with `content: null`. Caching an empty string
+  under that prompt would poison the cache for every later paraphrase of
+  it — the one failure mode where the cache actively makes things worse
+  rather than merely failing to help.
+
+**What is *not* verified, stated plainly:** `openai_demo.py` has never
+been run. There is no API key on this machine. `tests/test_openai.py`
+exercises the real request-building and error-handling code against
+`httpx.MockTransport`, which catches a malformed body, a missing header,
+a mishandled 401, a 429 whose reason is buried in the JSON, and a
+response shape change. It cannot catch a wrong assumption about what the
+live service actually returns. The script may not work first time; the
+docstring, `examples/README.md` and this entry all say so rather than
+implying it was tested. What *is* verified is that with no key it stops
+with an actionable message and exit code 1 rather than a traceback.
+
+**What I learned:** the increment as specified was "add examples", but
+two of the three examples needed code that didn't exist — a provider,
+and in `postgres_demo.py`'s case, a reason to exist at all. The useful
+question turned out to be "what does each script show that the others
+don't", and answering it is what produced the persistence demo. Three
+scripts that all showed a hit and a miss would have been a complete-
+looking `examples/` folder that demonstrated one thing three times.

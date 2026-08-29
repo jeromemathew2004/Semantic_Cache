@@ -775,3 +775,52 @@ invites the reasonable inference that the third is different or private. The
 section is short and mostly conventions — env-var precedence, raising `LLMError`
 rather than a provider-specific exception, accepting an injectable client for
 tests, not adding a singleton.
+
+## `OpenAIProvider` uses `httpx`, not the `openai` SDK (2026-08-29)
+
+The OpenAI provider builds its request with `httpx`, which the project
+already depends on for `OllamaProvider`, rather than adding the official
+SDK. The SDK gives automatic retries, streaming, typed exceptions,
+async support and pagination; this provider makes one POST with a bearer
+token and needs none of it. The trade is a seventh direct dependency
+against roughly forty lines of request-building and error translation.
+Rejected because the dependency is permanent and the forty lines are
+written once — and because the error messages this file produces are
+better than the SDK's for this use: 401 and 429 both get a message
+saying which of their two common causes applies, which is what a reader
+whose script just stopped needs to know. Revisit if streaming or tool
+calls are ever wanted, since those are where the SDK earns its place.
+
+## The OpenAI API key is read at call time (2026-08-29)
+
+`OpenAIProvider` reads `OPENAI_API_KEY` inside `call()` rather than in
+`__init__`, so constructing a provider without a key is not an error and
+a key exported afterwards still works. The alternative — validating in
+the constructor — fails earlier, which is usually better, but here it
+would make `OpenAIProvider()` unusable as a default argument and would
+put the failure a step away from the place where the message ("set
+OPENAI_API_KEY, or pass api_key=...") can be acted on. The cost is that a
+missing key surfaces one call later than it could.
+
+## A null completion raises rather than caching an empty string (2026-08-29)
+
+`_extract_text` raises `LLMError` when `choices[0].message.content` is
+null, which is how OpenAI signals a refusal or a tool call. The
+alternative is to cache whatever came back. This is the one place where
+the cache can actively make things worse rather than merely failing to
+help: an empty string stored under a prompt is served again for every
+later paraphrase of that prompt, so a single refusal becomes a permanent
+wrong answer for a whole cluster of questions. Raising costs an
+uncached miss; caching costs a poisoned entry.
+
+## `examples/postgres_demo.py` exists to show persistence across processes (2026-08-29)
+
+The third example script exists because `live_demo.py` demonstrates a
+cache hit *within one process*, which the in-memory backend does
+perfectly well — so nothing in the repository actually showed what the
+Postgres backend is for. `postgres_demo.py` is run twice: the first run
+populates the table and calls the model, the second run answers both
+prompts from rows a previous process wrote, making zero model calls. The
+alternative was a third script demirroring the other two against a
+different provider, which would have made `examples/` look complete while
+demonstrating one capability three times.

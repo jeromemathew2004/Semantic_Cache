@@ -96,13 +96,31 @@ python examples/live_demo.py
 SEMCACHE_LLM_MODEL=llama3.2:3b python examples/live_demo.py   # bigger gap
 ```
 
+**See it survive a restart** — the point of the Postgres backend:
+
+```bash
+docker compose up -d db
+python examples/postgres_demo.py --reset   # populates, calls the model
+python examples/postgres_demo.py           # zero model calls, fromows from run 1
+```
+
+**See it in front of OpenAI** — needs an API key. This is the one
+script never run here (no key on the development machine); it is
+verified only against a stub transport. See
+[`examples/README.md`](examples/README.md).
+
+```bash
+export OPENAI_API_KEY=sk-...
+python examples/openai_demo.py
+```
+
 **Run the benchmark** (~7 seconds, no network, no API key):
 
 ```bash
 python benchmarks/run_benchmark.py
 ```
 
-**Run the tests** (100 of them; none require Ollama or Postgres):
+**Run the tests** (114 of them; none require Ollama, OpenAI or Postgres):
 
 ```bash
 pytest
@@ -246,13 +264,16 @@ docker-compose.yml api + pgvector Postgres, `docker compose up`
   similarity.py    cosine_similarity — the vector comparison, numpy only
   embeddings.py    EmbeddingProvider protocol + sentence-transformers implementation
   llm.py           LLMProvider protocol + Ollama implementation
+  openai.py        OpenAI implementation of the same protocol
   main.py          FastAPI app: three endpoints, snapshot on startup/shutdown
 benchmarks/
   workload.py      25 curated paraphrase clusters + 42 distinct prompts
   run_benchmark.py hit rate, precision, latency, threshold sweep
 examples/
   live_demo.py     miss vs hit against a real Ollama model
-tests/             100 tests, +25 more when a Postgres DSN is set
+  postgres_demo.py  the cache outliving the process that filled it
+  openai_demo.py    the cache in front of a hosted API
+tests/             114 tests, +25 more when a Postgres DSN is set
 docs/              see below
 ```
 

@@ -483,6 +483,49 @@ source.
 `build_backend`. Imported by `app/main.py`. Nothing else depends on it — the
 library classes stay usable without any configuration.
 
+## `app/openai.py`
+
+**Purpose:** the second `LLMProvider`, and the one that shows the
+protocol in `app/llm.py` is actually provider-agnostic — adding a
+hosted API behind the cache changed no line anywhere else.
+
+- **`class OpenAIProvider`** — one POST to `/chat/completions` with a
+  bearer token. Same config ordering as `OllamaProvider` (constructor
+  argument, then env var, then default), so
+  `SEMCACHE_OPENAI_MODEL=gpt-4o` switches models with no code change.
+  `base_url` is configurable because Azure, Together, Groq, vLLM and
+  Ollama's own compatibility endpoint all speak this request shape.
+- **`_status_message`** — turns an HTTP error into something
+  actionable. 401 and 429 are overwhelmingly the two that happen, and
+  the status code alone doesn't distinguish "bad key" from "revoked
+  key", or "out of quota" from "too fast" — so the message OpenAI puts
+  in `error.message` is surfaced.
+- **`_extract_text`** — pulls the completion out, raising on an
+  unexpected shape rather than caching `None`.
+
+**Non-obvious bits:**
+- **Written with `httpx`, not the `openai` SDK.** The SDK gives retries,
+  streaming and typed errors, none of which this uses, for a seventh
+  direct dependency. See `docs/decisions.md`.
+- **The API key is read inside `call()`, not `__init__`.** So a key
+  exported after the provider is constructed still works, and
+  `OpenAIProvider()` is usable as a default argument. The cost is that a
+  missing key surfaces one call later than it could.
+- **A null `content` raises rather than being cached.** A refusal or a
+  tool call returns `content: null`. An empty string cached under a
+  prompt is served again for every later paraphrase of it — the one
+  place the cache can make things actively worse rather than merely
+  fail to help.
+- **Never run against the real API.** There is no key on this machine.
+  `tests/test_openai.py` covers request shape, auth header, 401/429/timeout
+  and malformed responses against `httpx.MockTransport`; it cannot cover
+  a wrong assumption about what the live service returns.
+
+**Connections:** imports `LLMError` from `app/llm.py` and `httpx`.
+Used by `examples/openai_demo.py` and `tests/test_openai.py`. Not
+imported by `app/main.py` — the service never calls an LLM; only the
+examples do.
+
 ## `app/main.py`
 
 **Purpose:** the FastAPI app — turns HTTP requests into calls on a single
@@ -672,6 +715,27 @@ from `app.cache`, `EmbeddingProvider` and `get_default_embedder` from `app.embed
 and the corpus from `benchmarks/workload.py`. Inserts the repository root on
 `sys.path` so `app` resolves when the file is run directly as a script. Nothing
 imports it.
+
+## `examples/`
+
+Three scripts, each showing something the others don't. See
+[`examples/README.md`](../examples/README.md) for what each needs to run.
+
+| script | shows | verified |
+| --- | --- | --- |
+| `live_demo.py` | a miss vs. a hit against a real model | ✅ 326x / 1021x |
+| `postgres_demo.py` | the cache **outliving the process** | ✅ run 2 answers from run 1's rows |
+| `openai_demo.py` | a hosted API behind the cache | ❌ never run |
+
+`postgres_demo.py` is the one that justifies increment 11's database
+backend: `live_demo.py` shows a hit within one process, which the
+in-memory backend does perfectly well. Run twice, it makes zero model
+calls on the second run and answers both prompts from rows a
+previous process wrote.
+
+`openai_demo.py` has never been run — there is no OpenAI key on this
+machine. It fails with an actionable message rather than a traceback
+when the key is absent, which *is* verified.
 
 ## `examples/live_demo.py`
 
