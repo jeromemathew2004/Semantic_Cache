@@ -108,6 +108,17 @@ python benchmarks/run_benchmark.py
 pytest
 ```
 
+With a Postgres DSN set, 25 more run — the storage conformance suite is
+parameterised over both backends:
+
+```bash
+SEMCACHE_TEST_POSTGRES_DSN=postgresql://postgres:pw@localhost:5433/semcache pytest
+```
+
+CI (`.github/workflows/ci.yml`) runs the full 125 on every pull request, with a
+pgvector service container. It is configured to *fail* rather than skip if that
+container is missing, so database coverage can't silently disappear.
+
 ---
 
 ## How it works
@@ -256,6 +267,7 @@ an OpenAI/Anthropic provider is one new class rather than a restructure.
 
 | file | what's in it |
 | --- | --- |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | how to add a storage backend, embedding provider, or LLM provider |
 | [`docs/architecture.md`](docs/architecture.md) | every Python file: purpose, key functions, how they connect, what's non-obvious |
 | [`docs/decisions.md`](docs/decisions.md) | every design tradeoff, including the ones rejected and why |
 | [`docs/build-log.md`](docs/build-log.md) | dated entry per increment: what, why, what I learned |

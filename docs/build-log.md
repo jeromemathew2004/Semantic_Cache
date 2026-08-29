@@ -861,3 +861,126 @@ about that configuration. Tests verify the code you thought to write a test for;
 running the thing verifies the composition. The `.dockerignore` number makes the
 same point from the other direction — 1.1 GB of build context would have been a
 silent tax on every build forever, and nothing but doing it would have shown it.
+
+## 2026-08-28 — Increment 14 (Phase 2): GitHub Actions CI
+
+**What:** `.github/workflows/ci.yml` running the full suite on every pull request
+and on pushes to `main`/`develop`, with a `pgvector/pgvector:pg16` service
+container so all **125** tests run rather than 100 with 25 skipped. Plus a
+three-line change to `tests/test_storage.py` that turns the Postgres skip into a
+failure under CI.
+
+**The promise from increment 11, kept.** That increment's decision entry ended:
+*"CI should eventually assert that the Postgres tests actually ran rather than
+trusting the total."* This is that. A silent skip reads exactly like a pass, so
+a service container that failed to start would have left the suite green with a
+quarter of the storage coverage missing and nothing in the output saying so.
+Now, when `CI` is set and no DSN is configured, the fixture calls `pytest.fail`
+instead of `pytest.skip`. GitHub Actions sets `CI` automatically, so it needed no
+new configuration. Verified both directions locally:
+
+```
+CI=true, no DSN    -> 25 passed, 25 errors   (loud, as intended)
+CI=true, with DSN  -> 125 passed
+```
+
+**What I could and couldn't verify.** `act` isn't installed, so the workflow
+itself is genuinely unverified until it runs on GitHub — saying otherwise would
+be a guess. What I could do is verify the *substance*: run the exact sequence CI
+performs inside a fresh `python:3.13-slim` container with nothing but
+`pip install -r requirements.txt`, `CI=true`, and a DSN pointing at the compose
+database over its network.
+
+```
+125 passed, 1 warning in 63.55s
+```
+
+That is the check worth having, because it catches the failure mode a local run
+cannot: a dependency that only passes here because my virtualenv has something
+extra installed. It also confirms torch CPU wheels exist for Python 3.13, which
+I had flagged as a risk when choosing the version.
+
+**Design notes:**
+
+*CPU wheels in CI too.* The install step uses the same
+`--extra-index-url .../whl/cpu` as the Dockerfile. Without it a runner downloads
+the CUDA build — ~2 GB it will never use — on every cache miss.
+
+*Two caches.* pip via `actions/setup-python`, and `~/.cache/huggingface` for the
+~90 MB of model weights. Without the second, every run re-downloads the model
+and CI depends on huggingface.co being reachable.
+
+*`concurrency` with `cancel-in-progress`.* Superseding runs get cancelled, which
+matters more than usual when installing torch dominates the run time.
+
+*A `python -m app.config` step* before the tests, so a CI log opens with the
+resolved configuration. Cheap, and it fails fast on a malformed environment
+rather than surfacing as a confusing test error.
+
+**Deliberately not included:** the Docker image build (7 minutes, a different job
+with a different purpose) and linting (introducing ruff now would mean fixing
+whatever it flags across twelve modules — a separate decision, not a CI one).
+
+**What I learned:** the interesting part of this increment was not the YAML, it
+was noticing that the skip-when-absent design from increment 11 becomes a
+liability the moment CI exists. The same behaviour that makes a checkout
+friendly to someone without a database makes CI dishonest, and the fix is to let
+the *environment* decide which of those two contexts you're in. Worth
+generalising: a test that skips is making a claim about the environment, and
+when the environment is supposed to be controlled, that claim should be checked
+rather than trusted.
+
+**Still outstanding:** `requirements.txt` is unpinned, which CI sharpens — a new
+torch or transformers release can turn the suite red with no change from me, and
+yesterday's green build won't reproduce. Flagged rather than folded in, since
+pinning is a real decision about update discipline.
+
+## 2026-08-28 — Increment 15 (Phase 2): CONTRIBUTING.md
+
+**What:** `CONTRIBUTING.md` covering setup, running the tests three ways, and
+how to add each of the three protocols — `StorageBackend`, `EmbeddingProvider`
+and `LLMProvider`. The `LLMProvider` section is beyond the letter of the Phase 2
+item, which names only the first two, but it's the same shape and the obvious
+next question a contributor asks.
+
+**Verified by following it.** A CONTRIBUTING.md that has never been executed is
+a guess, so rather than re-reading it I did what it says: wrote a throwaway
+`ScratchBackend` from the contract table alone — a plain `dict` plus an explicit
+recency counter, deliberately *not* an `OrderedDict`, so it couldn't accidentally
+inherit the reference implementation's behaviour — then followed the wiring steps
+verbatim.
+
+```
+step 3 (one line into BACKENDS)   -> 50 passed, 25 skipped
+step 4 (two edits in config.py)   -> Settings accepted backend='scratch'
+                                      build_backend returned ScratchBackend
+```
+
+All 25 conformance tests passed against a backend written only from the
+documented contract, which is the strongest evidence available that the contract
+table is complete and the "one line" claim is accurate. Everything was reverted
+afterwards; `git status` on `app/` and `tests/` confirms no residue.
+
+**And it found a real gap.** `describe()` reported `snapshot=disabled` for the
+new backend. `Settings.effective_snapshot_path` returns the JSON path only when
+`backend == "memory"` and `None` otherwise — the intent was "Postgres is already
+durable", but the check is written against the *name*, not against durability.
+So any third backend silently gets persistence turned off, whether or not it is
+volatile. Added to CONTRIBUTING as a documented gotcha rather than changed,
+since altering the default would be a behaviour change outside this increment's
+scope.
+
+**What the document deliberately isn't:** there is no code of conduct, no PR
+template, no commit-message convention, no "be respectful" section. Those are
+filler here, and they would dilute the parts carrying real information — the
+four divergences the Postgres backend actually hit, the silent-failure mode of
+mixing embedding models, and the lazy-import rule for optional dependencies.
+
+**What I learned:** writing this made clear how much of the extension story was
+carried by increment 10's conformance suite rather than by any prose. "Add your
+backend to `BACKENDS` and 25 tests validate it" is a *checkable* instruction;
+without that, the same document would have been a list of things to be careful
+about, and a contributor's only feedback would have been whether the app seemed
+to work. The measurable difference between those two situations was one
+`pytest.fixture(params=...)` written two increments earlier for a different
+reason.

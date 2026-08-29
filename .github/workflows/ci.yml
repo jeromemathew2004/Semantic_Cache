@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+
+# A new push to the same branch makes the in-flight run obsolete. Cancelling it
+# matters more than usual here: installing torch is the bulk of every run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      # The conformance suite in tests/test_storage.py runs against every
+      # backend in its BACKENDS list. Without a database the Postgres half
+      # skips, so CI supplies one and gets all 125 tests instead of 100.
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: semcache
+          POSTGRES_DB: semcache
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d semcache"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      SEMCACHE_TEST_POSTGRES_DSN: postgresql://postgres:semcache@localhost:5432/semcache
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      # ~90 MB of model weights. Without this the suite re-downloads them from
+      # huggingface.co on every run, which is slow and makes CI depend on a
+      # third party being reachable.
+      - name: Cache embedding model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-all-MiniLM-L6-v2-${{ runner.os }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          # CPU wheels only. The default index resolves torch to the CUDA build,
+          # which is ~2 GB of libraries a CI runner will never use.
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+            -r requirements.txt
+
+      - name: Show resolved configuration
+        run: python -m app.config
+
+      - name: Run tests
+        # `CI` is set by GitHub Actions, and tests/test_storage.py turns the
+        # Postgres skip into a failure when it sees it. So a service container
+        # that failed to start can't leave the suite silently green with a
+        # quarter of the storage coverage missing.
+        run: pytest -q

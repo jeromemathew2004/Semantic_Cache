@@ -26,10 +26,22 @@ def _in_memory():
 
 
 def _postgres():
-    """Skips rather than fails when no database is configured, so the suite
-    stays green on a machine without Postgres — which matters for CI and for
-    anyone running the tests to understand the project."""
+    """Skips when no database is configured, so the suite stays green on a
+    machine without Postgres — but **fails** under CI.
+
+    A silent skip reads exactly like a pass. Locally that is the right trade:
+    someone reading the project shouldn't need a database to run the tests. In
+    CI it is a trap, because a service container that failed to start would
+    leave the suite green with a quarter of the storage coverage missing and
+    nothing in the output saying so. GitHub Actions sets `CI` automatically, so
+    this needs no extra configuration.
+    """
     if not POSTGRES_DSN:
+        if os.getenv("CI"):
+            pytest.fail(
+                "SEMCACHE_TEST_POSTGRES_DSN is not set under CI. The Postgres "
+                "conformance tests must run there - check the service container."
+            )
         pytest.skip("SEMCACHE_TEST_POSTGRES_DSN not set")
     from app.postgres import PostgresBackend
 

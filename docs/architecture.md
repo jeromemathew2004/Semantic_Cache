@@ -717,7 +717,7 @@ and `LLMError` / `LLMProvider` / `OllamaProvider` from `app.llm`. Inserts the
 repository root on `sys.path` so `app` resolves when run directly as a script,
 the same as `benchmarks/run_benchmark.py`. Nothing imports it.
 
-## Deployment files (`Dockerfile`, `docker-compose.yml`, `.dockerignore`)
+## Deployment and CI files (`Dockerfile`, `docker-compose.yml`, `.dockerignore`, `.github/workflows/ci.yml`)
 
 Not Python, but they are how the project actually runs, so they belong here.
 Added in increment 13.
@@ -751,6 +751,22 @@ Added in increment 13.
     `docs/decisions.md` rather than silently ignored.
   - Every setting flows through increment 12's `SEMCACHE_*` variables, so no
     application code exists to support "running in Docker".
+- **`.github/workflows/ci.yml`** — runs the full suite on every pull request and
+  on pushes to `main`/`develop`. A `pgvector/pgvector:pg16` **service container**
+  supplies `SEMCACHE_TEST_POSTGRES_DSN`, so CI runs all 125 tests rather than the
+  100 a database-less checkout gets.
+  - Installs from the **CPU wheel index**, same as the Dockerfile — otherwise
+    every cache miss downloads ~2 GB of CUDA libraries the runner never uses.
+  - Caches pip and `~/.cache/huggingface`; without the second, every run
+    re-downloads the ~90 MB model and CI depends on huggingface.co.
+  - `concurrency` with `cancel-in-progress`, since installing torch dominates
+    each run.
+  - Runs `python -m app.config` before the tests, so a log opens with the
+    resolved configuration and a malformed environment fails fast.
+  - **`tests/test_storage.py` fails rather than skips when `CI` is set and no
+    DSN is present.** A silent skip reads like a pass, so a service container
+    that failed to start would otherwise leave CI green with a quarter of the
+    storage coverage missing. See `docs/decisions.md`.
 
 ## `tests/`
 

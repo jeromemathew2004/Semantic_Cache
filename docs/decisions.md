@@ -717,3 +717,61 @@ express absence and should behave as absence. The alternative, requiring the
 variable to be omitted entirely, is technically defensible and practically
 hostile: compose files, CI systems and Kubernetes manifests all make setting a
 variable to empty far easier than conditionally omitting it.
+
+## Postgres tests fail under CI rather than skipping (2026-08-28)
+
+`tests/test_storage.py` skips its Postgres parameters when
+`SEMCACHE_TEST_POSTGRES_DSN` is unset, except when `CI` is also set, where it
+fails instead. The skip exists so that a fresh checkout passes without a
+database — someone reading the project should not need Postgres running to see
+the tests go green. In CI that same behaviour is a trap: a service container
+that failed to start would leave the run green with a quarter of the storage
+coverage silently missing, and a passing build is exactly when nobody reads the
+output closely. Making the environment decide keeps both properties. GitHub
+Actions sets `CI=true` on its own, so this required no new configuration. The
+generalisation worth remembering: a skipped test is an unverified claim about
+the environment, and where the environment is controlled, that claim should be
+checked.
+
+## CI runs tests only — no image build, no linting (2026-08-28)
+
+The workflow installs dependencies and runs pytest. Building the Docker image
+was considered and left out: it takes about seven minutes, it verifies packaging
+rather than correctness, and it belongs in a separate job gated differently
+(probably on merges to `main`, not on every push to a branch). Linting was left
+out for a different reason — adding ruff now would mean fixing whatever it flags
+across twelve modules in the same change, which is a code-style decision wearing
+a CI costume. Both are small additions later; neither is what "run the full
+pytest suite on every PR" asked for.
+
+## CI installs CPU-only torch wheels (2026-08-28)
+
+The install step passes `--extra-index-url https://download.pytorch.org/whl/cpu`,
+mirroring the Dockerfile. Without it, a cache miss makes every runner download
+the CUDA build — roughly 2 GB of libraries no CI job will ever use — which is
+slow and, on a busy repository, wasteful of the shared runner pool. The cost is
+that CI cannot exercise GPU code paths, which this project does not have.
+
+## CONTRIBUTING.md documents this project, not open source in general (2026-08-28)
+
+The file covers setup, the test commands, and the three extension points, and
+deliberately omits a code of conduct, PR templates, commit-message conventions
+and contributor-etiquette prose. Those are conventional and would make the file
+look more complete, which is precisely the problem: they carry no information
+specific to this project, and padding the document makes the parts that do carry
+information — the four contract divergences the Postgres backend actually hit,
+the silent failure mode of mixing embedding models, the lazy-import rule for
+optional dependencies — harder to find. If the project ever takes outside
+contributions at volume, that boilerplate is worth adding then, when it is
+answering real questions rather than anticipating imagined ones.
+
+## `LLMProvider` documented alongside the other two protocols (2026-08-28)
+
+The Phase 2 item names `StorageBackend` and `EmbeddingProvider`.
+`CONTRIBUTING.md` documents `LLMProvider` too. It is the same protocol shape,
+it is the extension a reader is most likely to want next (adding OpenAI or
+Anthropic), and a contributing guide that explains two of three interfaces
+invites the reasonable inference that the third is different or private. The
+section is short and mostly conventions — env-var precedence, raising `LLMError`
+rather than a provider-specific exception, accepting an injectable client for
+tests, not adding a singleton.
