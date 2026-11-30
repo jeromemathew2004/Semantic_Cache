@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .venv/
+venv/
 .pytest_cache/
 cache_snapshot.json
 docs/concepts/
